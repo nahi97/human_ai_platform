@@ -1,9 +1,21 @@
 # Prompts (Claude Code session)
 
-All prompts I sent in the Claude Code session that built this repo, verbatim and in order.
-Tool: Claude Code (VS Code extension). Model: `claude-opus-5-5` (Claude Opus 5.5).
-The assistant's replies (plans, progress notes, verification reports) are in the exported
-transcript in this folder.
+The prompts I sent in the Claude Code session that built this repo, verbatim and in order.
+Tool: Claude Code (VS Code extension) and Claude. Model: `claude-opus-5-5` (Claude Opus 5.5). Effort: High
+
+---
+
+## How Prompt 1 was written
+
+I drafted the initial prompt with Claude (claude.ai chat, model: claude-opus-5-5), then pasted it into a
+Claude Code session in VS Code. I wanted a structured, detailed prompt rather than "build this" or
+"complete this", because it leaves less room for ambiguity.
+
+My prompt in that chat:
+
+```text
+What prompt should I write to claude code for this assignment to be efficiently executed? Just the prompt, don't complete the task: "[full text of technical-assessment-multi-participant-human-ai-experiment-platform-v4.md]"
+```
 
 ---
 
