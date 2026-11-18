@@ -1,0 +1,101 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+export type Phase = "WAITING" | "STARTING" | "DISCUSSION" | "VOTING" | "ROUND_RESULT" | "RESULTS";
+
+export interface ChatMessage { id: string; round: number; from: string; text: string; ts: number }
+export interface Tally { round: number; counts: Record<string, number> }
+export interface Result { decision_maker: string; rule: "most_votes" | "earlier_rounds" | "random_draw"; tied: string[] }
+
+export interface Snapshot {
+  type: "snapshot";
+  server_now: number;
+  phase: Phase;
+  round: number;
+  total_rounds: number;
+  deadline: number | null;
+  you: string | null;
+  players: string[];
+  messages: ChatMessage[];
+  chat_open: boolean;
+  my_vote: string | null;
+  tallies: Tally[];
+  result: Result | null;
+}
+
+export type ConnState = "connecting" | "open" | "reconnecting" | "replaced";
+
+const TOKEN_KEY = "participant_token"; // sessionStorage: one seat per tab
+const CLOSE_REPLACED = 4001;
+
+function readToken(): string | null {
+  try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
+}
+function writeToken(t: string) {
+  try { sessionStorage.setItem(TOKEN_KEY, t); } catch { /* private mode: seat lasts for this page only */ }
+}
+
+export function useSession() {
+  const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [conn, setConn] = useState<ConnState>("connecting");
+  const [error, setError] = useState<string | null>(null);
+  const [skewMs, setSkewMs] = useState(0); // server clock - client clock
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    let stopped = false;
+    let attempt = 0;
+    let retryTimer: number | undefined;
+
+    const connect = () => {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      wsRef.current = ws;
+      ws.onopen = () => {
+        attempt = 0;
+        setConn("open");
+        ws.send(JSON.stringify({ type: "hello", token: readToken() }));
+      };
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "welcome") writeToken(msg.token);
+        else if (msg.type === "snapshot") {
+          setSkewMs(msg.server_now * 1000 - Date.now());
+          setSnap(msg);
+          setError(null);
+        } else if (msg.type === "error") setError(msg.message);
+      };
+      ws.onclose = (ev) => {
+        if (stopped) return;
+        if (ev.code === CLOSE_REPLACED) { setConn("replaced"); return; } // never reconnect
+        setConn("reconnecting");
+        attempt += 1;
+        retryTimer = window.setTimeout(connect, Math.min(500 * 2 ** attempt, 5000));
+      };
+    };
+    connect();
+    return () => {
+      stopped = true;
+      window.clearTimeout(retryTimer);
+      wsRef.current?.close();
+    };
+  }, []);
+
+  const send = useCallback((data: object) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+  }, []);
+
+  return { snap, conn, error, skewMs, send };
+}
+
+/** Seconds left until `deadline` (server epoch seconds), corrected for clock skew. */
+export function useCountdown(deadline: number | null, skewMs: number): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (deadline == null) return;
+    const id = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [deadline]);
+  if (deadline == null) return 0;
+  return Math.max(0, Math.ceil((deadline * 1000 - (now + skewMs)) / 1000));
+}
