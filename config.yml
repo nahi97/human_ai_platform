@@ -1,0 +1,53 @@
+# Experiment configuration. Mounted into the backend container: edit, then
+# `docker compose restart backend` (no rebuild needed).
+#
+# Env overrides (take precedence over this file):
+#   CONDITION         -> active_condition
+#   CHAT_SECONDS      -> durations.chat
+#   VOTE_SECONDS      -> durations.vote
+#   MIN_WAIT_SECONDS  -> durations.min_wait (fixed value, e.g. 0 for test runs)
+
+active_condition: 2h1ai
+
+# Participant types per condition. Order is irrelevant: labels (Player A/B/C)
+# are shuffled per session.
+conditions:
+  3h: [human, human, human]
+  2h1ai: [human, human, ai]
+  1h2ai: [human, ai, ai]
+
+rounds: 2
+
+durations:            # seconds
+  starting: 3         # countdown before round 1
+  chat: 60            # discussion phase per round
+  vote: 20            # vote phase per round (ends early when all 3 voted)
+  round_result: 8     # anonymous tally shown between rounds
+  waiting_grace: 5    # a waiting human who disconnects keeps the seat this long
+  min_wait: [6, 15]   # randomized minimum waiting time from first human's arrival
+
+# Feedback between rounds: "tally" = anonymous vote counts, "none" = no feedback
+feedback: tally
+
+ai:
+  provider: anthropic          # anthropic | scripted (anthropic falls back to scripted without a key)
+  model: claude-haiku-5-5      # alternative: claude-opus-5-5
+  effort: medium               # low | medium | high
+  llm_timeout_cap: 8           # max seconds per LLM call (further capped by remaining phase time)
+  pacing:
+    first_msg: [4, 12]         # seconds into the round before an agent may open
+    stagger: [3, 7]            # extra delay for the 2nd AI seat
+    min_gap: 8                 # min seconds between an agent's own messages
+    max_msgs_per_round: 3
+    reaction: [1.5, 4]         # "reading" delay in seconds (LLM latency counts towards it)
+    typing_cps: [4, 7]         # simulated typing speed, characters per second
+    vote_window: [0.25, 0.85]  # fraction of the vote phase in which the AI casts its vote
+  personas:
+    - name: pragmatic
+      style: "practical and brief, likes to get to a decision quickly"
+    - name: curious
+      style: "friendly, asks the others questions before committing"
+    - name: confident
+      style: "self-assured, happy to volunteer but open to being convinced"
+    - name: laid-back
+      style: "relaxed and informal, uses lowercase, goes along with good arguments"

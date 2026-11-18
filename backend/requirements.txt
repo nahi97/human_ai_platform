@@ -1,0 +1,6 @@
+fastapi==0.163.2
+uvicorn[standard]==0.54.0
+pymongo==4.20.0
+pydantic==2.14.3
+pyyaml==6.0.3
+anthropic==2.10.0

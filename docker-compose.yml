@@ -1,0 +1,40 @@
+services:
+  mongo:
+    image: mongo:8
+    # Not published to the host (avoids clashing with a local MongoDB).
+    # Inspect data with: docker compose exec mongo mongosh experiment
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      CONFIG_PATH: /config/config.yml
+      CONDITION: ${CONDITION:-}
+      CHAT_SECONDS: ${CHAT_SECONDS:-}
+      VOTE_SECONDS: ${VOTE_SECONDS:-}
+      MIN_WAIT_SECONDS: ${MIN_WAIT_SECONDS:-}
+    volumes:
+      - ./config.yml:/config/config.yml:ro
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"   # FRONTEND_PORT=3001 if 3000 is taken
+    depends_on:
+      - backend
+
+volumes:
+  mongo-data:
