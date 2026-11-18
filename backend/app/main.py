@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from .ai.agent import make_agent_factory
+from .ai.llm import LLM
 from .config import load_config
 from .db import DB
 from .lobby import Manager
@@ -16,7 +19,16 @@ log = logging.getLogger("app")
 
 
 def build_agent_factory(cfg):
-    return None  # AI agent is wired in later (phase d)
+    llm = None
+    if cfg.ai.provider == "anthropic":
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            llm = LLM(cfg.ai.model, cfg.ai.effort)
+            log.info("AI agents: LLM (%s, effort=%s), scripted fallback", cfg.ai.model, cfg.ai.effort)
+        else:
+            log.warning("AI agents: ANTHROPIC_API_KEY not set -> scripted agent")
+    else:
+        log.info("AI agents: scripted (provider=scripted)")
+    return make_agent_factory(llm)
 
 
 @asynccontextmanager

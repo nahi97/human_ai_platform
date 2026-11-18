@@ -1,0 +1,21 @@
+"""Never let an AI seat repeat a longer line that is already in the chat."""
+import re
+
+MIN_LEN = 20  # short lines like "ok", "sounds good" may legitimately repeat
+
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", text.lower())).strip()
+
+
+def is_duplicate(text: str, transcript: list[str]) -> bool:
+    cand = normalize(text)
+    if len(cand) < MIN_LEN:
+        return False
+    for line in transcript:
+        other = normalize(line)
+        if len(other) < MIN_LEN:
+            continue
+        if cand == other or cand in other or other in cand:
+            return True
+    return False

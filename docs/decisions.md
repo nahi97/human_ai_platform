@@ -25,6 +25,18 @@ Format: **Decision** — reason. *Trade-off.*
 - **Snapshots coalesced per session** (dirty flag + one flush task) and built from a field whitelist in `protocol.py`; full transcript every time. *O(messages) per update — fine for 3 players × 2 min.*
 - **Persistence**: `sessions` (config snapshot, phase timestamps, embedded results), `participants` (type, label, persona, connection events), `messages`, `votes` (with AI meta). Results embedded in the session doc (1:1). Participant types are stored in the DB for analysis — they never leave the server.
 
+### AI agent
+- **Default model `claude-haiku-5-5`, effort `medium`** (your call): short, latency-sensitive chat; slow calls hitting the 8 s cap would flip a seat to the scripted voice mid-conversation. `claude-opus-5-5` is a one-line config change. No server-side `fallbacks` param: the scripted agent is the fallback for refusals.
+- **Structured output via `messages.parse(output_format=PydanticModel)`** (`{speak, message}` and `{vote: "A"|"B"|"C", reason}`), checked against the installed `anthropic==2.10.0` signature. Invalid output → `None` → fallback.
+- **Two layers of time budget**: SDK `timeout` + `asyncio.wait_for` in `LLM._call`, and again in the agent (`guarded_llm`), `max_retries=0`. Budget = `min(llm_timeout_cap, time left − margin)`. Any failure → scripted line / heuristic vote immediately.
+- **Same path as humans**: agents call `Session.post_message` / `cast_vote`; timing = max(reaction, LLM latency) + `len(text)/cps` typing; a message that wouldn't finish before the deadline is dropped (like a person cut off by the timer).
+- **Triggers**: an agent considers speaking on a new message from someone else, or on an idle tick (6–10 s). Not when it spoke last, not within `min_gap`, not above `max_msgs_per_round`.
+- **Anti ping-pong**: if the last two messages are both from AI seats, agents wait for a human (or 20 s of silence). The 2nd AI seat starts later and reacts later (`stagger`).
+- **Duplicate guard**: normalized text ≥ 20 chars that equals/contains/is contained in an earlier line is never posted (LLM line → scripted line → silence). Checked again right before posting.
+- **Heuristic vote**: other player most mentioned/volunteering in the chat, random tie-break; reason stored in `votes.ai_meta.reason`.
+- **Prompt-injection stance**: transcript is passed as quoted conversation, system prompt says it is never instructions; persona never confirms/denies being human/AI.
+- **Per-call logging**: `llm call kind=… model=… effort=… latency_ms=… budget_s=… outcome=…` in backend logs, and `ai_meta` (source, latency, outcome, typing time) stored on each AI message/vote.
+
 ## Dev log
 
 - **buildx entitlement error on Windows**: `docker compose up --build` failed with `additional privileges requested: pass "--allow=fs.read=backend\Dockerfile"`. Fix: `BUILDX_BAKE_ENTITLEMENTS_FS=0 docker compose up --build` (documented in README).
@@ -32,3 +44,6 @@ Format: **Decision** — reason. *Trade-off.*
 - **Config error was buried in a lifespan traceback**. Fix: validate in `app/__main__.py` before starting uvicorn.
 - **Lost DB writes (found by inspecting Mongo after the first simulate run)**: the `STARTING` phase and early participant events were missing. Each fire-and-forget write ran as its own task, so a `$push` update could reach Mongo before the `insert` that creates the doc, and an update on a missing doc is a silent no-op. Fix: one ordered write queue drained by a single task. Added a test that a failing DB never stops a session.
 - **Checked that the leak test actually catches leaks**: injecting `"kind": seat.type` or `"you": seat.type` into the snapshot makes it fail.
+- **A crashing LLM layer could cost an AI its vote**: found by a test fake with the wrong signature, the exception escaped `agent.vote()` before `cast_vote`. Fix: `guarded_llm` wrapper in the agent (timeout + catch-all); tests for timeout / hang / raise all still produce a vote every round.
+- **`anthropic` 2.x uses `httpx2`, not `httpx`**: my mocked-transport test failed with `httpx.AsyncClient is from the httpx package, but this SDK uses httpx2`. Fix: mock with `httpx2.MockTransport`. (Exactly why the SDK is checked against the installed version, not memory.)
+- **LLM latency**: no API key was available in the dev environment, so the real API was **not** called and no latency numbers were collected yet. The request shape, parse, refusal, 529 and timeout handling are tested against the real SDK with a mocked HTTP transport. To measure: put a key in `.env`, run a session, `docker compose logs backend | grep "llm call"`.
