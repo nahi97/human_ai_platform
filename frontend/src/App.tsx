@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useCountdown, useSession, type ChatMessage, type Snapshot, type Tally } from "./ws";
 
 const RULE_TEXT: Record<string, string> = {
@@ -80,7 +80,9 @@ function Discussion({ snap, skewMs, send }: { snap: Snapshot; skewMs: number; se
 function Chat({ messages, you, open, send }: { messages: ChatMessage[]; you: string | null; open: boolean; send: SendFn }) {
   const [text, setText] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
-  useEffect(() => endRef.current?.scrollIntoView({ block: "end" }), [messages.length]);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "end" }); // block body: an effect must not return a non-function
+  }, [messages.length]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -98,13 +100,13 @@ function Chat({ messages, you, open, send }: { messages: ChatMessage[]; you: str
           const divider = m.round !== lastRound ? <div className="divider" key={`r${m.round}`}>Round {m.round}</div> : null;
           lastRound = m.round;
           return (
-            <div key={m.id}>
+            <Fragment key={m.id}>
               {divider}
               <div className={`msg ${m.from === you ? "mine" : ""}`}>
                 <span className="who">{m.from === you ? `You (Player ${m.from})` : `Player ${m.from}`}</span>
                 <span className="text">{m.text}</span>
               </div>
-            </div>
+            </Fragment>
           );
         })}
         <div ref={endRef} />

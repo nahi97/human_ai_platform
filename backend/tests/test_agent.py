@@ -133,6 +133,11 @@ async def test_ping_pong_guard():
     now = time.time()
     s.messages[:] = [{"id": "1", "round": 1, "from": a1.label, "text": "x", "ts": now},
                      {"id": "2", "round": 1, "from": a2.label, "text": "y", "ts": now}]
+    first, second = (s.agents[x.label] for x in sorted((a1, a2), key=lambda x: s.agents[x.label].index))
+    saved = list(s.messages)
+    s.messages[:] = []
+    assert first.should_consider(0) is True and second.should_consider(0) is False  # one opener only
+    s.messages[:] = saved
     agent = s.agents[a1.label]
     agent.last_sent = 0
     assert agent.should_consider(0) is False        # two AI lines in a row -> wait for a human

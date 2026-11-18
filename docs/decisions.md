@@ -1,5 +1,20 @@
 # Decisions & dev log
 
+The spec says "no more than 2 hours" (§1) and "4-hour limit" (§4). I worked to the 2-hour box.
+
+## Verification summary
+
+| Check | How | Result |
+|---|---|---|
+| Unit/integration tests | `pytest` (51): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition | pass |
+| Leak test sensitivity | injected `seat.type` into the snapshot twice | test fails as it should |
+| End-to-end, all 3 conditions | `scripts/simulate.py` against the Docker stack with `CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0` | all reach RESULTS, clients agree on the Decision Maker |
+| Raw WebSocket payload | printed a DISCUSSION snapshot in 1h2ai | labels, text and timestamps only |
+| Real browser UI | headless Chromium (Playwright, dev-only, not in repo): 2 tabs in one context, chat, refresh, duplicate tab, vote, results; DOM + console scanned for type words | pass, no console output |
+| Minimum wait | lone human in 1h2ai with the default config | matched after 6.6 / 11.0 / 13.1 s |
+| Persistence | mongosh after runs | phases, participants + events, messages, votes (+ AI meta), results present |
+| LLM against the real API | — | **not run** (no key in the dev environment) |
+
 ## Decisions
 
 Format: **Decision** — reason. *Trade-off.*
@@ -46,4 +61,7 @@ Format: **Decision** — reason. *Trade-off.*
 - **Checked that the leak test actually catches leaks**: injecting `"kind": seat.type` or `"you": seat.type` into the snapshot makes it fail.
 - **A crashing LLM layer could cost an AI its vote**: found by a test fake with the wrong signature, the exception escaped `agent.vote()` before `cast_vote`. Fix: `guarded_llm` wrapper in the agent (timeout + catch-all); tests for timeout / hang / raise all still produce a vote every round.
 - **`anthropic` 2.x uses `httpx2`, not `httpx`**: my mocked-transport test failed with `httpx.AsyncClient is from the httpx package, but this SDK uses httpx2`. Fix: mock with `httpx2.MockTransport`. (Exactly why the SDK is checked against the installed version, not memory.)
+- **Both AI seats opened the chat** (seen in a raw payload during verification): the 2nd seat started "typing" its opener before the 1st seat's message landed. Fix: only AI seat #0 may speak into an empty chat.
+- **Frontend blanked as soon as the first chat message arrived** (found by a headless Playwright run; `pageerror: l is not a function`). `useEffect(() => endRef.current?.scrollIntoView(...))` returned the call's result to React as a "cleanup". Current Chromium's `scrollIntoView()` evidently returns a value, so React's cleanup call crashed the tree. Fix: block-bodied effect. Lesson: the WebSocket-level simulate script can't catch rendering bugs, so drive the real UI too.
+- **Own messages weren't right-aligned**: each message sat in a wrapper `<div>`, so `align-self` had no effect. Fix: keyed `Fragment`.
 - **LLM latency**: no API key was available in the dev environment, so the real API was **not** called and no latency numbers were collected yet. The request shape, parse, refusal, 529 and timeout handling are tested against the real SDK with a mocked HTTP transport. To measure: put a key in `.env`, run a session, `docker compose logs backend | grep "llm call"`.

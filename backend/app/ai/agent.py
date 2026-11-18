@@ -61,7 +61,7 @@ class AIAgent:
         if time.time() - self.last_sent < self.p.min_gap:
             return False
         if not msgs:
-            return True
+            return self.index == 0   # only one AI seat may open an empty chat
         last = msgs[-1]
         silence = time.time() - last["ts"]
         if last["from"] == self.me:
