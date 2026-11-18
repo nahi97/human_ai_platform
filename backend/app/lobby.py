@@ -1,0 +1,112 @@
+"""Lobby & connection manager: seat assignment, reconnects, duplicate tabs, broadcasts."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from typing import Optional
+
+from fastapi import WebSocket
+
+from .config import Config
+from .db import DB
+from .protocol import CLOSE_REPLACED, build_snapshot
+from .session import AgentFactory, Phase, Seat, Session
+
+log = logging.getLogger("lobby")
+
+
+class Manager:
+    def __init__(self, cfg: Config, db: DB, agent_factory: Optional[AgentFactory] = None):
+        self.cfg = cfg
+        self.db = db
+        self.agent_factory = agent_factory
+        self.sessions: list[Session] = []                    # creation order = oldest first
+        self.by_token: dict[str, tuple[Session, Seat]] = {}
+        self.sockets: dict[str, WebSocket] = {}              # seat.id -> current socket
+        self._flush: dict[str, asyncio.Task] = {}
+        self._dirty: set[str] = set()
+
+    # ------------------------------------------------------------ seat routing
+    def join(self, token: Optional[str]) -> tuple[Session, Seat, Optional[str]]:
+        """Returns (session, seat, new_token). new_token is None on a reconnect."""
+        if token and token in self.by_token:
+            session, seat = self.by_token[token]
+            return session, seat, None
+        # New arrival (or a token from before a server restart): oldest waiting
+        # session with a free human seat, else a fresh session.
+        session = next((s for s in self.sessions
+                        if s.phase == Phase.WAITING and s.free_human_seat() is not None), None)
+        if session is None:
+            session = Session(self.cfg, self.db, self.notify, self.agent_factory)
+            self.sessions.append(session)
+            log.info("new session %s", session.id[:8])
+        seat = session.free_human_seat()
+        new_token = secrets.token_urlsafe(18)
+        self.by_token[new_token] = (session, seat)
+        session.occupy(seat, new_token)
+        return session, seat, new_token
+
+    # ----------------------------------------------------------- connections
+    async def attach(self, session: Session, seat: Seat, ws: WebSocket) -> None:
+        old = self.sockets.get(seat.id)
+        self.sockets[seat.id] = ws
+        seat.connected = True
+        if seat.grace_task:
+            seat.grace_task.cancel()
+            seat.grace_task = None
+        if old is not None and old is not ws:
+            # Same participant opened in another tab: newest connection wins.
+            try:
+                await old.close(code=CLOSE_REPLACED)
+            except Exception:
+                pass
+            session.log_seat_event(seat, "replaced_by_new_tab")
+        else:
+            session.log_seat_event(seat, "connected")
+        await self.send_snapshot(session, seat)
+
+    def detach(self, session: Session, seat: Seat, ws: WebSocket) -> None:
+        if self.sockets.get(seat.id) is not ws:
+            return  # an older, replaced socket closing: ignore
+        del self.sockets[seat.id]
+        seat.connected = False
+        session.log_seat_event(seat, "disconnected")
+        if session.phase == Phase.WAITING:
+            seat.grace_task = asyncio.create_task(self._grace(session, seat))
+
+    async def _grace(self, session: Session, seat: Seat) -> None:
+        await asyncio.sleep(self.cfg.durations.waiting_grace)
+        seat.grace_task = None
+        if seat.connected or session.phase != Phase.WAITING:
+            return
+        if seat.token:
+            self.by_token.pop(seat.token, None)
+        session.release(seat)
+        log.info("released seat in session %s after grace period", session.id[:8])
+
+    # ------------------------------------------------------------- broadcast
+    def notify(self, session: Session) -> None:
+        """Called by sessions after every state change; coalesces into one flush."""
+        self._dirty.add(session.id)
+        task = self._flush.get(session.id)
+        if task is None or task.done():
+            self._flush[session.id] = asyncio.create_task(self._flush_session(session))
+
+    async def _flush_session(self, session: Session) -> None:
+        while session.id in self._dirty:
+            self._dirty.discard(session.id)
+            await asyncio.gather(*(self.send_snapshot(session, s) for s in session.human_seats))
+
+    async def send_snapshot(self, session: Session, seat: Seat) -> None:
+        ws = self.sockets.get(seat.id)
+        if ws is None:
+            return
+        try:
+            await ws.send_json(build_snapshot(session, seat))
+        except Exception as e:
+            log.debug("send failed: %s", e)
+
+    def shutdown(self) -> None:
+        for s in self.sessions:
+            s.stop()

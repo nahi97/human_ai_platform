@@ -1,16 +1,22 @@
 """FastAPI entry point. Single uvicorn worker: live session state is in-process memory."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from .config import load_config
 from .db import DB
+from .lobby import Manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
+
+
+def build_agent_factory(cfg):
+    return None  # AI agent is wired in later (phase d)
 
 
 @asynccontextmanager
@@ -20,8 +26,10 @@ async def lifespan(app: FastAPI):
     await db.connect()
     app.state.cfg = cfg
     app.state.db = db
+    app.state.manager = Manager(cfg, db, build_agent_factory(cfg))
     log.info("config loaded: condition=%s types=%s rounds=%d", cfg.active_condition, cfg.participant_types, cfg.rounds)
     yield
+    app.state.manager.shutdown()
     await db.close()
 
 
@@ -31,3 +39,47 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "db": await app.state.db.ping()}
+
+
+async def send_error(ws: WebSocket, code: str, message: str) -> None:
+    await ws.send_json({"type": "error", "code": code, "message": message})
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    manager: Manager = ws.app.state.manager
+    await ws.accept()
+    try:
+        hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
+    except Exception:
+        await ws.close(code=1008)
+        return
+    if not isinstance(hello, dict) or hello.get("type") != "hello":
+        await ws.close(code=1008)
+        return
+    token = hello.get("token") if isinstance(hello.get("token"), str) else None
+
+    session, seat, new_token = manager.join(token)
+    if new_token:
+        await ws.send_json({"type": "welcome", "token": new_token})
+    await manager.attach(session, seat, ws)
+    try:
+        while True:
+            msg = await ws.receive_json()
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("type")
+            if kind == "chat" and isinstance(msg.get("text"), str):
+                if session.post_message(seat, msg["text"]) is None:
+                    await send_error(ws, "chat_closed", "Chat is not open right now.")
+            elif kind == "vote" and isinstance(msg.get("target"), str):
+                if not session.cast_vote(seat, msg["target"]):
+                    await send_error(ws, "vote_rejected", "Vote not accepted.")
+            else:
+                await send_error(ws, "bad_message", "Unknown message.")
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        log.info("socket error: %s", e)
+    finally:
+        manager.detach(session, seat, ws)

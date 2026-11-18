@@ -122,12 +122,14 @@ def _apply_env(raw: dict, env: dict[str, str]) -> dict:
         if val is None or val.strip() == "":
             continue
         val = val.strip()
-        if var == "MIN_WAIT_SECONDS":
-            parsed: object = [float(val), float(val)]
-        elif var == "CONDITION":
-            parsed = val
+        if var == "CONDITION":
+            parsed: object = val
         else:
-            parsed = float(val)
+            try:
+                num = float(val)
+            except ValueError:
+                raise ValueError(f"{var}={val!r} is not a number") from None
+            parsed = [num, num] if var == "MIN_WAIT_SECONDS" else num
         node = raw
         for key in path[:-1]:
             node = node.setdefault(key, {})
