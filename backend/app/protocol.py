@@ -26,6 +26,7 @@ def waiting_snapshot() -> dict:
 
 
 def build_snapshot(session: Session, seat: Seat) -> dict:
+    """Everything one participant may see right now. Labels only: no types, personas or seat counts."""
     if session.phase == Phase.WAITING:
         return waiting_snapshot()
 

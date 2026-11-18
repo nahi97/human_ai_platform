@@ -38,24 +38,35 @@ VOLUNTEER_RE = re.compile(r"\b(i can do|i could do|i'?ll do|i will do|i'?d like 
 
 
 def mentions(text: str, label: str) -> bool:
-    # Upper-case label only, so the article "a" doesn't count as a mention of Player A.
+    """True if `text` mentions Player `label` ("B", "Player B", "player b").
+
+    Only the upper-case label counts, so the article "a" isn't a mention of Player A.
+    """
     return bool(re.search(rf"\b(?:[Pp]layer\s*)?{label}\b", text))
 
 
 class Scripted:
+    """Fallback agent without an LLM: randomized template lines that react to the chat, and a heuristic vote.
+
+    Each template is used at most once per seat until the pool runs out, to avoid repeating itself.
+    """
+
     def __init__(self, me: str, rng: Optional[random.Random] = None):
         self.me = me
         self.rng = rng or random.Random()
         self.used: set[str] = set()
 
     def _pick(self, pool: list[str], **kw) -> str:
+        """Random unused template from `pool`, filled with `kw`."""
         options = [t for t in pool if t not in self.used] or pool
         tpl = self.rng.choice(options)
         self.used.add(tpl)
         return tpl.format(**kw)
 
     def message(self, messages: list[dict], others: list[str]) -> str:
-        o = self.rng.choice(others)
+        """A line reacting to the last message: opener, reply to being mentioned, reply to a volunteer,
+        or a generic line naming one of `others`."""
+        o =self.rng.choice(others)
         if not messages:
             return self._pick(OPENERS)
         last = messages[-1]

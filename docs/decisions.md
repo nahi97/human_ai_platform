@@ -52,6 +52,17 @@ Format: **Decision** — reason. *Trade-off.*
 - **Prompt-injection stance**: transcript is passed as quoted conversation, system prompt says it is never instructions; persona never confirms/denies being human/AI.
 - **Per-call logging**: `llm call kind=… model=… effort=… latency_ms=… budget_s=… outcome=…` in backend logs, and `ai_meta` (source, latency, outcome, typing time) stored on each AI message/vote.
 
+### Linting
+- **pylint (dev-only, `requirements-dev.txt`), config in the root `pyproject.toml`** — run from `backend/`: `python -m pylint app tests ../scripts/simulate.py` (10.00/10). Pylint finds a `pyproject.toml` by searching up to the git root, so the CLI and the VS Code extension (which runs from the repo root) use the same settings; an `init-hook` puts `backend/` on the path so a test file linted alone can import `app`. *A root file for a backend-only tool.*
+- **All checks on; the only setting changed is max line length 120** (default 100) — 47 lines were 101–120 chars.
+- **Docstrings on every module, class and function**, tests and private helpers included.
+- **Intentional exceptions are suppressed inline, on that line, with the reason** — never globally:
+  `broad-exception-caught` where one failure must not stop a session (session driver, agent tasks, LLM call,
+  DB writer, socket sends), and the size checks on `Session`/`Manager`/`AIAgent` (their state), `LLM.chat`/`vote`
+  (the prompt needs every argument) and the agent's guard chains.
+- **`ws_endpoint` was split**: message handling moved into `handle_message()` (pylint `too-many-branches`).
+- **Fixed what pylint found**: redundant `except CancelledError: raise` (it is a `BaseException`, so `except Exception` never caught it), `DB.db` set outside `__init__`, `lifespan(app)` shadowing the module-level `app`, an unused import/variable, the test `sys.path` hack (now `pythonpath = .` in `pytest.ini`), import order and unused arguments in tests.
+
 ## Dev log
 
 - **buildx entitlement error on Windows**: `docker compose up --build` failed with `additional privileges requested: pass "--allow=fs.read=backend\Dockerfile"`. Fix: `BUILDX_BAKE_ENTITLEMENTS_FS=0 docker compose up --build` (documented in README).

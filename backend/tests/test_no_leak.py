@@ -3,12 +3,12 @@ import asyncio
 import json
 
 import pytest
+from conftest import FakeWS, make_cfg
 
 from app.db import NullDB
 from app.lobby import Manager
 from app.protocol import build_snapshot
 from app.session import Phase
-from conftest import FakeWS, make_cfg
 
 ALLOWED_KEYS = {"type", "server_now", "phase", "round", "total_rounds", "deadline", "you", "players",
                 "messages", "chat_open", "my_vote", "tallies", "result",
@@ -18,6 +18,7 @@ FORBIDDEN_VALUES = {"human", "ai", "AI", "Human", "bot", "agent", "persona"}
 
 
 def walk(obj, path="$"):
+    """Yield (json_path, value) for every leaf; fail on any dict key outside ALLOWED_KEYS."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             assert k in ALLOWED_KEYS, f"unexpected key {path}.{k}"
@@ -30,7 +31,8 @@ def walk(obj, path="$"):
 
 
 def assert_clean(payload, personas):
-    raw = json.dumps(payload)
+    """Fail if a payload has an unexpected key, a type word as a value, or any persona text."""
+    raw =json.dumps(payload)
     for path, value in walk(payload):
         if isinstance(value, str):
             assert value not in FORBIDDEN_VALUES, f"{path} = {value!r}"
@@ -41,7 +43,8 @@ def assert_clean(payload, personas):
 
 @pytest.mark.parametrize("condition", ["3h", "2h1ai", "1h2ai"])
 async def test_no_type_leak_in_any_phase(condition):
-    cfg = make_cfg(condition, chat=0.15, vote=0.15, round_result=0.05, starting=0.05)
+    """Every snapshot in every phase, built and actually sent, carries no type or persona info."""
+    cfg =make_cfg(condition, chat=0.15, vote=0.15, round_result=0.05, starting=0.05)
     personas = [p.name for p in cfg.ai.personas] + [p.style for p in cfg.ai.personas]
     m = Manager(cfg, NullDB())
     sockets = []
@@ -66,7 +69,7 @@ async def test_no_type_leak_in_any_phase(condition):
         seen.add(session.phase)
         await asyncio.sleep(0.01)
     seen.add(session.phase)
-    assert seen >= {Phase.WAITING, Phase.STARTING, Phase.DISCUSSION, Phase.VOTING, Phase.ROUND_RESULT, Phase.RESULTS} - {Phase.WAITING}
+    assert seen >= {Phase.STARTING, Phase.DISCUSSION, Phase.VOTING, Phase.ROUND_RESULT, Phase.RESULTS}
 
     await asyncio.sleep(0.05)
     for ws in sockets:                          # everything that actually went over the wire
@@ -77,9 +80,10 @@ async def test_no_type_leak_in_any_phase(condition):
 
 
 async def test_waiting_snapshot_reveals_no_head_count():
-    m = Manager(make_cfg("3h", min_wait=[10, 10]), NullDB())
+    """The waiting room shows no players, label or deadline, so nobody can count who has arrived."""
+    m =Manager(make_cfg("3h", min_wait=[10, 10]), NullDB())
     s, seat, _ = m.join(None)
     m.join(None)
     snap = build_snapshot(s, seat)
-    assert snap["players"] == [] and snap["you"] is None and snap["deadline"] is None
+    assert not snap["players"] and snap["you"] is None and snap["deadline"] is None
     m.shutdown()

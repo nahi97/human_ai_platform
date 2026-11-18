@@ -1,0 +1,10 @@
+# Tool config only (pylint). The backend's dependencies live in backend/requirements*.txt.
+# Pylint finds this file from the repo root or from backend/ (it searches up to the git root),
+# so the CLI and editor integrations use the same settings.
+
+[tool.pylint.main]
+# Make `app` importable when a single test file is linted on its own (e.g. by an editor).
+init-hook = "import sys, pathlib; c = pathlib.Path.cwd().resolve(); sys.path[:0] = [str(p / 'backend') for p in (c, *c.parents) if (p / 'backend' / 'app').is_dir()][:1]"
+
+[tool.pylint.format]
+max-line-length = 120

@@ -1,17 +1,16 @@
-import sys
+"""Shared test helpers: a config factory with tiny durations, a fake WebSocket, the repo's config path."""
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from app.config import Config  # noqa: E402
+from app.config import Config  # importable via `pythonpath = .` in pytest.ini
 
 REPO_CONFIG = Path(__file__).resolve().parents[2] / "config.yml"
 
 
 def make_cfg(condition="3h", **durations) -> Config:
-    d = {"starting": 0.01, "chat": 0.05, "vote": 0.05, "round_result": 0.01,
+    """Valid config for `condition` with near-zero durations; keyword args override single durations."""
+    d ={"starting": 0.01, "chat": 0.05, "vote": 0.05, "round_result": 0.01,
          "waiting_grace": 0.05, "min_wait": [0, 0]}
     d.update(durations)
     return Config.model_validate({
@@ -25,19 +24,24 @@ def make_cfg(condition="3h", **durations) -> Config:
 
 
 class FakeWS:
+    """Stand-in for a FastAPI WebSocket: records what is sent and the close code."""
+
     def __init__(self):
         self.sent: list[dict] = []
         self.closed_with: int | None = None
 
     async def send_json(self, data):
+        """Record `data`; fail like a real socket once closed."""
         if self.closed_with is not None:
             raise RuntimeError("closed")
         self.sent.append(data)
 
     async def close(self, code=1000):
+        """Remember the close code."""
         self.closed_with = code
 
 
 @pytest.fixture
 def cfg():
+    """Default test config (3 humans, tiny durations)."""
     return make_cfg()

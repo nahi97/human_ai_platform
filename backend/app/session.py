@@ -28,6 +28,8 @@ MAX_MESSAGE_LEN = 300
 
 
 class Phase(str, Enum):
+    """Session phases, in order; the value is what clients see."""
+
     WAITING = "WAITING"
     STARTING = "STARTING"
     DISCUSSION = "DISCUSSION"
@@ -37,12 +39,15 @@ class Phase(str, Enum):
 
 
 def now_dt() -> datetime:
+    """Current UTC time as a timezone-aware datetime (stored in MongoDB as a date)."""
     return datetime.now(timezone.utc)
 
 
 @dataclass(eq=False)
 class Seat:
-    type: str                      # "human" | "ai" -- NEVER sent to clients
+    """One of the 3 places in a session, human or AI. Compared by identity."""
+
+    type: str                     # "human" | "ai" -- NEVER sent to clients
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     token: Optional[str] = None    # humans: bearer token kept in the tab's sessionStorage
     label: Optional[str] = None    # "A" | "B" | "C", assigned at start
@@ -52,18 +57,29 @@ class Seat:
 
     @property
     def is_ai(self) -> bool:
+        """True for an AI seat."""
         return self.type == "ai"
 
 
 class Agent(Protocol):
-    async def discuss(self, round_no: int) -> None: ...
-    async def vote(self, round_no: int) -> None: ...
+    """What the session needs from an AI seat's controller."""
+
+    async def discuss(self, round_no: int) -> None:
+        """Take part in the chat until the DISCUSSION phase is cancelled."""
+
+    async def vote(self, round_no: int) -> None:
+        """Cast this round's vote via `Session.cast_vote`."""
 
 
 AgentFactory = Callable[["Session", Seat], Agent]
 
 
-class Session:
+class Session:  # pylint: disable=too-many-instance-attributes  # the state machine's state lives here
+    """One experiment run: 3 seats, the phase driver and timers, chat, votes and the result.
+
+    `notify(session)` is called after every change so the lobby can push snapshots.
+    """
+
     def __init__(
         self,
         cfg: Config,
@@ -124,15 +140,19 @@ class Session:
     # ------------------------------------------------------------------ helpers
     @property
     def human_seats(self) -> list[Seat]:
+        """The seats humans can take."""
         return [s for s in self.seats if not s.is_ai]
 
     def free_human_seat(self) -> Optional[Seat]:
+        """First human seat nobody holds, or None if the session is full."""
         return next((s for s in self.human_seats if s.token is None), None)
 
     def seat_by_label(self, label: str) -> Optional[Seat]:
+        """The seat shown as `label` ("A"/"B"/"C"), or None before labels are assigned."""
         return next((s for s in self.seats if s.label == label), None)
 
     def log_seat_event(self, seat: Seat, event: str) -> None:
+        """Append a connection event (connected, disconnected, ...) to the participant's DB record."""
         self.db.update("participants", {"_id": seat.id},
                        {"$push": {"events": {"event": event, "phase": self.phase.value, "at": now_dt()}}})
 
@@ -166,6 +186,7 @@ class Session:
                 self._start_check = None
 
     def maybe_start(self) -> None:
+        """Start if every human seat is taken and the minimum wait has passed; otherwise re-check later."""
         if self.phase != Phase.WAITING or self.free_human_seat() is not None:
             return
         delay = (self.min_wait_until or 0) - time.time()
@@ -175,12 +196,14 @@ class Session:
             self._start_check = asyncio.create_task(self._start_after(delay))
 
     async def _start_after(self, delay: float) -> None:
+        """Wait out the rest of the minimum wait, then check again."""
         await asyncio.sleep(delay)
         self._start_check = None
         self.maybe_start()  # re-check: a seat may have been freed meanwhile
 
     # ------------------------------------------------------------------ running
     def start(self) -> None:
+        """Shuffle labels onto seats, create the AI agents and launch the phase driver."""
         labels = list(LABELS)
         self.rng.shuffle(labels)
         for seat, label in zip(self.seats, labels):
@@ -196,6 +219,7 @@ class Session:
         self._driver = asyncio.create_task(self._run())
 
     async def _run(self) -> None:
+        """Phase driver: STARTING, then each round's DISCUSSION/VOTING/ROUND_RESULT, then RESULTS."""
         d = self.cfg.durations
         try:
             await self._enter(Phase.STARTING, d.starting)
@@ -209,13 +233,18 @@ class Session:
                 if r < self.cfg.rounds:
                     await self._enter(Phase.ROUND_RESULT, d.round_result)
             self._finish()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        # Log a crash instead of losing it in an unawaited task. CancelledError is a BaseException,
+        # so cancellation still propagates.
+        except Exception:  # pylint: disable=broad-exception-caught
             log.exception("session %s driver crashed", self.id)
 
     async def _enter(self, phase: Phase, seconds: float, agent_job: Optional[str] = None,
                      early: Optional[asyncio.Event] = None) -> None:
+        """Run one phase: record it, start the agents' job for it, broadcast, then wait.
+
+        The wait ends after `seconds`, or earlier when `early` is set (everyone voted).
+        Agent tasks still running at the end of the phase are cancelled.
+        """
         self.phase = phase
         self.deadline = time.time() + seconds
         self.db.update("sessions", {"_id": self.id},
@@ -242,12 +271,12 @@ class Session:
         """An agent failure must never break the session."""
         try:
             await coro
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        # CancelledError is a BaseException, so cancellation still propagates.
+        except Exception:  # pylint: disable=broad-exception-caught
             log.exception("AI agent task failed in session %s", self.id[:8])
 
     def _finish(self) -> None:
+        """Decide the Decision Maker, enter RESULTS and store the result."""
         self.result = decide(self.tallies, seed=self.id)
         self.phase = Phase.RESULTS
         self.deadline = None
@@ -260,7 +289,12 @@ class Session:
 
     # ------------------------------------------------------------------ actions
     def post_message(self, seat: Seat, text: str, meta: Optional[dict] = None) -> Optional[dict]:
-        text = (text or "").strip()
+        """Add a chat message from a human or AI seat (same path for both).
+
+        Only during DISCUSSION; text is trimmed to MAX_MESSAGE_LEN. `meta` (AI only) is stored in
+        the DB, never sent to clients. Returns the message, or None if it was rejected.
+        """
+        text =(text or "").strip()
         if self.phase != Phase.DISCUSSION or not text or seat.label is None:
             return None
         text = text[:MAX_MESSAGE_LEN]
@@ -277,10 +311,16 @@ class Session:
         return msg
 
     async def _wake_agents(self) -> None:
+        """Let AI agents waiting on `new_message` react to the new line."""
         async with self.new_message:
             self.new_message.notify_all()
 
     def cast_vote(self, seat: Seat, target: str, meta: Optional[dict] = None) -> bool:
+        """Record this round's vote for `target` (self-votes allowed). Votes are final.
+
+        Returns False if not VOTING, the label is unknown or the seat already voted.
+        Ends the vote phase early once every seat has voted.
+        """
         if self.phase != Phase.VOTING or seat.label is None or target not in LABELS:
             return False
         round_votes = self.votes[self.round]
@@ -298,6 +338,7 @@ class Session:
         return True
 
     def stop(self) -> None:
+        """Cancel every task of this session (server shutdown)."""
         for t in (self._driver, self._start_check, *self._phase_tasks):
             if t:
                 t.cancel()

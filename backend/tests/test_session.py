@@ -1,32 +1,38 @@
+"""Session state machine: phase order, rounds, chat and vote rules, failure isolation."""
 import asyncio
 
-import pytest
-
-from app.db import NullDB
-from app.session import Phase, Session
 from conftest import make_cfg
+
+from app.db import DB, NullDB
+from app.session import Phase, Session
 
 
 def new_session(cfg, phases=None):
+    """Session on a NullDB; if `phases` is given, each new (phase, round) is appended to it."""
     def notify(s):
+        """Record a phase change (notify is also called for other updates)."""
         if phases is not None and (not phases or phases[-1] != (s.phase, s.round)):
             phases.append((s.phase, s.round))
     return Session(cfg, NullDB(), notify)
 
 
 def fill(session):
+    """Put a human in every human seat."""
     for i, seat in enumerate(session.human_seats):
         session.occupy(seat, f"tok{i}")
 
 
 async def wait_for_phase(session, phase, timeout=2.0):
+    """Wait until the session reaches `phase`; fail after `timeout` seconds."""
     async def poll():
+        """Check the phase every 2 ms."""
         while session.phase != phase:
             await asyncio.sleep(0.002)
     await asyncio.wait_for(poll(), timeout)
 
 
 async def test_full_state_machine_sequence():
+    """Phases run in the specified order, with no ROUND_RESULT after the final round."""
     phases = []
     s = new_session(make_cfg(), phases)
     assert s.phase == Phase.WAITING
@@ -43,7 +49,8 @@ async def test_full_state_machine_sequence():
 
 
 async def test_rounds_from_config():
-    cfg = make_cfg()
+    """The number of rounds comes from the config."""
+    cfg =make_cfg()
     cfg.rounds = 3
     phases = []
     s = new_session(cfg, phases)
@@ -54,7 +61,9 @@ async def test_rounds_from_config():
 
 
 async def test_chat_and_vote_rules_and_early_vote_end():
-    s = new_session(make_cfg(chat=0.2, vote=5))
+    """Chat only in DISCUSSION (trimmed, capped); votes only in VOTING, final, self-votes allowed;
+    the vote phase ends as soon as all 3 have voted."""
+    s =new_session(make_cfg(chat=0.2, vote=5))
     fill(s)
     await wait_for_phase(s, Phase.DISCUSSION)
     a, b, c = s.seats
@@ -77,7 +86,8 @@ async def test_chat_and_vote_rules_and_early_vote_end():
 
 
 async def test_missing_votes_are_abstentions():
-    s = new_session(make_cfg())
+    """Nobody votes: tallies are all zero and the result falls back to the random draw."""
+    s =new_session(make_cfg())
     fill(s)
     await wait_for_phase(s, Phase.RESULTS)
     assert s.tallies == [{"A": 0, "B": 0, "C": 0}] * 2
@@ -85,11 +95,18 @@ async def test_missing_votes_are_abstentions():
 
 
 async def test_failing_db_never_stops_a_session():
-    from app.db import DB
-
+    """Every DB write fails, yet the session runs to RESULTS and each write was attempted."""
+    # pylint: disable=protected-access  # the test wires DB internals to a broken collection
     class BrokenColl:
-        async def insert_one(self, *a): raise ConnectionError("mongo down")
-        async def update_one(self, *a, **k): raise ConnectionError("mongo down")
+        """A MongoDB collection whose writes always fail."""
+
+        async def insert_one(self, *_a):
+            """Fail like an unreachable server."""
+            raise ConnectionError("mongo down")
+
+        async def update_one(self, *_a, **_k):
+            """Fail like an unreachable server."""
+            raise ConnectionError("mongo down")
 
     db = DB()
     db.db = {"sessions": BrokenColl(), "participants": BrokenColl(), "messages": BrokenColl(), "votes": BrokenColl()}
@@ -105,9 +122,17 @@ async def test_failing_db_never_stops_a_session():
 
 
 async def test_ai_seats_get_personas_and_failing_agent_does_not_break_session():
+    """AI seats get a persona, and agents that crash don't stop the session."""
     class Boom:
-        async def discuss(self, r): raise RuntimeError("llm down")
-        async def vote(self, r): raise RuntimeError("llm down")
+        """An agent that crashes in every phase."""
+
+        async def discuss(self, _r):
+            """Crash during the discussion."""
+            raise RuntimeError("llm down")
+
+        async def vote(self, _r):
+            """Crash during the vote."""
+            raise RuntimeError("llm down")
 
     s = Session(make_cfg("1h2ai"), NullDB(), lambda _s: None, agent_factory=lambda sess, seat: Boom())
     assert all(seat.persona for seat in s.seats if seat.is_ai)

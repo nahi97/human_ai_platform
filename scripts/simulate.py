@@ -29,6 +29,10 @@ LEAK_WORDS = ['"human"', '"ai"', "persona", "is_ai", "bot"]
 
 
 async def client(name: str, url: str, timeout: float, raw_log: list[str]) -> dict:
+    """One fake human: join, chat once and vote once per round, return the RESULTS snapshot.
+
+    Every raw payload received is appended to `raw_log` for the leak check.
+    """
     async with websockets.connect(url) as ws:
         await ws.send(json.dumps({"type": "hello", "token": None}))
         chatted: set[int] = set()
@@ -59,7 +63,8 @@ async def client(name: str, url: str, timeout: float, raw_log: list[str]) -> dic
 
 
 async def main() -> int:
-    ap = argparse.ArgumentParser()
+    """Run the fake humans for one session and assert on the outcome; returns the exit code."""
+    ap =argparse.ArgumentParser()
     ap.add_argument("--condition", choices=HUMANS, required=True)
     ap.add_argument("--url", default="ws://localhost:3000/ws")
     ap.add_argument("--timeout", type=float, default=180)

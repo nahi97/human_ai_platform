@@ -48,6 +48,7 @@ Inspect data: `docker compose exec mongo mongosh experiment`, then e.g. `db.sess
 ```bash
 cd backend && python -m venv .venv && .venv/Scripts/pip install -r requirements-dev.txt   # (bin/ on macOS/Linux)
 .venv/Scripts/python -m pytest -q                        # 51 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak
+.venv/Scripts/python -m pylint app tests ../scripts/simulate.py   # lint (config: pyproject.toml)
 # end-to-end against the running stack (start it with short durations first):
 CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up -d
 .venv/Scripts/python ../scripts/simulate.py --condition 1h2ai

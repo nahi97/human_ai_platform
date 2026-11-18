@@ -27,7 +27,17 @@ IDLE_TICK = (6, 10)    # re-check the chat this often when nothing happens
 LONG_SILENCE = 20      # after this much silence the ping-pong guard relaxes
 
 
-class AIAgent:
+class AIAgent:  # pylint: disable=too-many-instance-attributes  # session refs + pacing state, all needed
+    """Controls one AI seat: decides when to speak, what to say and whom to vote for.
+
+    Args:
+        session: the session this seat belongs to.
+        seat: the AI seat (its label is set when the session starts).
+        llm: LLM backend, or None to use only the scripted agent.
+        index: 0 or 1 among the session's AI seats; seat 1 starts and reacts later (stagger).
+        rng: random source (injectable for tests).
+    """
+
     def __init__(self, session: Session, seat: Seat, llm: Optional[LLM], index: int,
                  rng: Optional[random.Random] = None):
         self.s = session
@@ -42,19 +52,29 @@ class AIAgent:
     # ---------------------------------------------------------------- helpers
     @property
     def me(self) -> str:
+        """This seat's label."""
         return self.seat.label
 
     def remaining(self) -> float:
+        """Seconds left in the current phase."""
         return (self.s.deadline or 0) - time.time()
 
     def is_ai_label(self, label: str) -> bool:
+        """True if `label` belongs to an AI seat (server-side only, used by the ping-pong guard)."""
         seat = self.s.seat_by_label(label)
         return bool(seat and seat.is_ai)
 
     def others(self) -> list[str]:
+        """The other two labels."""
         return [l for l in LABELS if l != self.me]
 
-    def should_consider(self, sent: int) -> bool:
+    def should_consider(self, sent: int) -> bool:  # pylint: disable=too-many-return-statements  # guard chain
+        """Whether to think about speaking now, given `sent` messages so far this round.
+
+        No if: the per-round cap is reached, the min gap since our last message hasn't passed,
+        we spoke last, or the last two lines were both from AI seats (wait for a human or a long
+        silence). Only AI seat 0 may open an empty chat.
+        """
         msgs = self.s.messages
         if sent >= self.p.max_msgs_per_round:
             return False
@@ -77,11 +97,12 @@ class AIAgent:
             return await asyncio.wait_for(coro, timeout=budget + 0.25)
         except asyncio.TimeoutError:
             return None, {"outcome": "agent_timeout", "latency_ms": int(budget * 1000)}
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # any LLM failure -> fallback
             log.exception("LLM layer raised")
             return None, {"outcome": f"agent_error:{type(e).__name__}"}
 
     async def wait_for_activity(self, seen: int, timeout: float) -> None:
+        """Wait until a new message arrives (the chat had `seen` messages) or `timeout` passes."""
         if len(self.s.messages) != seen:
             return
         try:
@@ -92,6 +113,8 @@ class AIAgent:
 
     # ------------------------------------------------------------- discussion
     async def discuss(self, round_no: int) -> None:
+        """Chat loop for one DISCUSSION phase: wait a human-like start delay, then react to new
+        messages or idle ticks until the phase ends (the session cancels this task)."""
         start_delay = self.rng.uniform(*self.p.first_msg)
         if self.index > 0:
             start_delay += self.rng.uniform(*self.p.stagger)
@@ -107,7 +130,13 @@ class AIAgent:
             if self.remaining() <= END_MARGIN:
                 return
 
+    # pylint: disable-next=too-many-return-statements  # each early exit is a distinct "don't post" case
     async def try_speak(self, round_no: int, sent: int) -> bool:
+        """Compose one message and post it after a reaction + typing delay. Returns True if posted.
+
+        Order: LLM (within its time budget) -> scripted line if the LLM failed or repeated the chat
+        -> silence if the scripted line would repeat too. The LLM may also choose to stay quiet.
+        """
         t0 = time.time()
         reaction = self.rng.uniform(*self.p.reaction)
         if self.index > 0:  # 2nd AI seat reacts a bit later so the two don't answer in lockstep
@@ -160,6 +189,7 @@ class AIAgent:
 
     # ------------------------------------------------------------------- vote
     async def vote(self, round_no: int) -> None:
+        """Pick a target (LLM, else heuristic) and cast it at a random moment inside the vote window."""
         start = time.time()
         total = self.remaining()
         lo, hi = self.p.vote_window
@@ -188,7 +218,9 @@ class AIAgent:
 
 
 def make_agent_factory(llm: Optional[LLM]):
+    """Return the `AgentFactory` the session calls for each AI seat at start (shares one LLM client)."""
     def factory(session: Session, seat: Seat) -> AIAgent:
+        """Create the agent for `seat`; its index among the AI seats decides the stagger."""
         ai_seats = [s for s in session.seats if s.is_ai]
         return AIAgent(session, seat, llm, index=ai_seats.index(seat))
     return factory

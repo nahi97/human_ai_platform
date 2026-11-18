@@ -13,12 +13,14 @@ from .ai.llm import LLM
 from .config import load_config
 from .db import DB
 from .lobby import Manager
+from .session import Seat, Session
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
 
 
 def build_agent_factory(cfg):
+    """Agent factory for AI seats: LLM-backed when provider is anthropic and a key is set, else scripted only."""
     llm = None
     if cfg.ai.provider == "anthropic":
         if os.environ.get("ANTHROPIC_API_KEY"):
@@ -32,16 +34,17 @@ def build_agent_factory(cfg):
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    cfg = load_config()  # already validated by `python -m app`; raises ConfigError otherwise
+async def lifespan(application: FastAPI):
+    """Startup: load config, connect the DB, create the session manager. Shutdown: stop sessions, flush the DB."""
+    cfg =load_config()  # already validated by `python -m app`; raises ConfigError otherwise
     db = DB()
     await db.connect()
-    app.state.cfg = cfg
-    app.state.db = db
-    app.state.manager = Manager(cfg, db, build_agent_factory(cfg))
+    application.state.cfg = cfg
+    application.state.db = db
+    application.state.manager = Manager(cfg, db, build_agent_factory(cfg))
     log.info("config loaded: condition=%s types=%s rounds=%d", cfg.active_condition, cfg.participant_types, cfg.rounds)
     yield
-    app.state.manager.shutdown()
+    application.state.manager.shutdown()
     await db.close()
 
 
@@ -50,20 +53,38 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/api/health")
 async def health():
+    """Liveness check; `db` is false if MongoDB does not answer (the app keeps running without it)."""
     return {"status": "ok", "db": await app.state.db.ping()}
 
 
 async def send_error(ws: WebSocket, code: str, message: str) -> None:
+    """Send a protocol `error` message to one client."""
     await ws.send_json({"type": "error", "code": code, "message": message})
+
+
+async def handle_message(session: Session, seat: Seat, ws: WebSocket, msg: object) -> None:
+    """Apply one client message (`chat` or `vote`) to the session; reply with an error if it is rejected."""
+    if not isinstance(msg, dict):
+        return
+    kind = msg.get("type")
+    if kind == "chat" and isinstance(msg.get("text"), str):
+        if session.post_message(seat, msg["text"]) is None:
+            await send_error(ws, "chat_closed", "Chat is not open right now.")
+    elif kind == "vote" and isinstance(msg.get("target"), str):
+        if not session.cast_vote(seat, msg["target"]):
+            await send_error(ws, "vote_rejected", "Vote not accepted.")
+    else:
+        await send_error(ws, "bad_message", "Unknown message.")
 
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    """One socket per participant: `hello` -> seat (new or rejoined) -> snapshots out, chat/vote in."""
     manager: Manager = ws.app.state.manager
     await ws.accept()
     try:
         hello = await asyncio.wait_for(ws.receive_json(), timeout=10)
-    except Exception:
+    except Exception:  # pylint: disable=broad-exception-caught  # timeout, bad JSON or disconnect: reject
         await ws.close(code=1008)
         return
     if not isinstance(hello, dict) or hello.get("type") != "hello":
@@ -77,21 +98,10 @@ async def ws_endpoint(ws: WebSocket):
     await manager.attach(session, seat, ws)
     try:
         while True:
-            msg = await ws.receive_json()
-            if not isinstance(msg, dict):
-                continue
-            kind = msg.get("type")
-            if kind == "chat" and isinstance(msg.get("text"), str):
-                if session.post_message(seat, msg["text"]) is None:
-                    await send_error(ws, "chat_closed", "Chat is not open right now.")
-            elif kind == "vote" and isinstance(msg.get("target"), str):
-                if not session.cast_vote(seat, msg["target"]):
-                    await send_error(ws, "vote_rejected", "Vote not accepted.")
-            else:
-                await send_error(ws, "bad_message", "Unknown message.")
+            await handle_message(session, seat, ws, await ws.receive_json())
     except WebSocketDisconnect:
         pass
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught  # any socket error ends this connection only
         log.info("socket error: %s", e)
     finally:
         manager.detach(session, seat, ws)

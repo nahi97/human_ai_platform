@@ -16,7 +16,9 @@ from .session import AgentFactory, Phase, Seat, Session
 log = logging.getLogger("lobby")
 
 
-class Manager:
+class Manager:  # pylint: disable=too-many-instance-attributes  # registries + broadcast state, all needed
+    """Owns all sessions: routes arrivals to seats, tracks each seat's socket and pushes snapshots."""
+
     def __init__(self, cfg: Config, db: DB, agent_factory: Optional[AgentFactory] = None):
         self.cfg = cfg
         self.db = db
@@ -49,7 +51,12 @@ class Manager:
 
     # ----------------------------------------------------------- connections
     async def attach(self, session: Session, seat: Seat, ws: WebSocket) -> None:
-        old = self.sockets.get(seat.id)
+        """Bind a socket to a seat and send it the current snapshot.
+
+        Cancels a pending grace period. If the seat already had a socket (duplicated tab),
+        the old one is closed with CLOSE_REPLACED.
+        """
+        old =self.sockets.get(seat.id)
         self.sockets[seat.id] = ws
         seat.connected = True
         if seat.grace_task:
@@ -59,7 +66,7 @@ class Manager:
             # Same participant opened in another tab: newest connection wins.
             try:
                 await old.close(code=CLOSE_REPLACED)
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # old socket may already be gone
                 pass
             session.log_seat_event(seat, "replaced_by_new_tab")
         else:
@@ -67,6 +74,7 @@ class Manager:
         await self.send_snapshot(session, seat)
 
     def detach(self, session: Session, seat: Seat, ws: WebSocket) -> None:
+        """Handle a closed socket. While WAITING the seat is kept for the grace period, then freed."""
         if self.sockets.get(seat.id) is not ws:
             return  # an older, replaced socket closing: ignore
         del self.sockets[seat.id]
@@ -76,6 +84,7 @@ class Manager:
             seat.grace_task = asyncio.create_task(self._grace(session, seat))
 
     async def _grace(self, session: Session, seat: Seat) -> None:
+        """Free the seat (and forget its token) if nobody reconnected before the session started."""
         await asyncio.sleep(self.cfg.durations.waiting_grace)
         seat.grace_task = None
         if seat.connected or session.phase != Phase.WAITING:
@@ -94,19 +103,22 @@ class Manager:
             self._flush[session.id] = asyncio.create_task(self._flush_session(session))
 
     async def _flush_session(self, session: Session) -> None:
+        """Send a snapshot to every human seat; repeat while new changes arrived during the send."""
         while session.id in self._dirty:
             self._dirty.discard(session.id)
             await asyncio.gather(*(self.send_snapshot(session, s) for s in session.human_seats))
 
     async def send_snapshot(self, session: Session, seat: Seat) -> None:
+        """Send this seat its snapshot, if it has a socket. Send errors are ignored (the client reconnects)."""
         ws = self.sockets.get(seat.id)
         if ws is None:
             return
         try:
             await ws.send_json(build_snapshot(session, seat))
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-exception-caught  # a dead socket must not affect others
             log.debug("send failed: %s", e)
 
     def shutdown(self) -> None:
+        """Stop every session's tasks (server shutdown)."""
         for s in self.sessions:
             s.stop()
