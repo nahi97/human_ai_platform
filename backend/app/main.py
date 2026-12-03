@@ -36,7 +36,7 @@ def build_agent_factory(cfg):
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     """Startup: load config, connect the DB, create the session manager. Shutdown: stop sessions, flush the DB."""
-    cfg =load_config()  # already validated by `python -m app`; raises ConfigError otherwise
+    cfg = load_config()  # already validated by `python -m app`; raises ConfigError otherwise
     db = DB()
     await db.connect()
     application.state.cfg = cfg

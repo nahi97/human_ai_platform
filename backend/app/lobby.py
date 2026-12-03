@@ -56,7 +56,7 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         Cancels a pending grace period. If the seat already had a socket (duplicated tab),
         the old one is closed with CLOSE_REPLACED.
         """
-        old =self.sockets.get(seat.id)
+        old = self.sockets.get(seat.id)
         self.sockets[seat.id] = ws
         seat.connected = True
         if seat.grace_task:

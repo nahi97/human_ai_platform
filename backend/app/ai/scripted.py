@@ -66,7 +66,7 @@ class Scripted:
     def message(self, messages: list[dict], others: list[str]) -> str:
         """A line reacting to the last message: opener, reply to being mentioned, reply to a volunteer,
         or a generic line naming one of `others`."""
-        o =self.rng.choice(others)
+        o = self.rng.choice(others)
         if not messages:
             return self._pick(OPENERS)
         last = messages[-1]

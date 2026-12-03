@@ -50,7 +50,7 @@ async def test_full_state_machine_sequence():
 
 async def test_rounds_from_config():
     """The number of rounds comes from the config."""
-    cfg =make_cfg()
+    cfg = make_cfg()
     cfg.rounds = 3
     phases = []
     s = new_session(cfg, phases)
@@ -63,7 +63,7 @@ async def test_rounds_from_config():
 async def test_chat_and_vote_rules_and_early_vote_end():
     """Chat only in DISCUSSION (trimmed, capped); votes only in VOTING, final, self-votes allowed;
     the vote phase ends as soon as all 3 have voted."""
-    s =new_session(make_cfg(chat=0.2, vote=5))
+    s = new_session(make_cfg(chat=0.2, vote=5))
     fill(s)
     await wait_for_phase(s, Phase.DISCUSSION)
     a, b, c = s.seats
@@ -87,7 +87,7 @@ async def test_chat_and_vote_rules_and_early_vote_end():
 
 async def test_missing_votes_are_abstentions():
     """Nobody votes: tallies are all zero and the result falls back to the random draw."""
-    s =new_session(make_cfg())
+    s = new_session(make_cfg())
     fill(s)
     await wait_for_phase(s, Phase.RESULTS)
     assert s.tallies == [{"A": 0, "B": 0, "C": 0}] * 2

@@ -117,6 +117,8 @@ class Session:  # pylint: disable=too-many-instance-attributes  # the state mach
 
         self._driver: Optional[asyncio.Task] = None
         self._phase_tasks: list[asyncio.Task] = []
+        # Strong refs to fire-and-forget tasks; the event loop only keeps weak ones.
+        self._bg_tasks: set[asyncio.Task] = set()
         self._all_voted = asyncio.Event()
         self.new_message = asyncio.Condition()  # AI agents wait on this
         self.agents: dict[str, Agent] = {}
@@ -294,7 +296,7 @@ class Session:  # pylint: disable=too-many-instance-attributes  # the state mach
         Only during DISCUSSION; text is trimmed to MAX_MESSAGE_LEN. `meta` (AI only) is stored in
         the DB, never sent to clients. Returns the message, or None if it was rejected.
         """
-        text =(text or "").strip()
+        text = (text or "").strip()
         if self.phase != Phase.DISCUSSION or not text or seat.label is None:
             return None
         text = text[:MAX_MESSAGE_LEN]
@@ -307,7 +309,9 @@ class Session:  # pylint: disable=too-many-instance-attributes  # the state mach
             **({"ai_meta": meta} if meta else {}),
         })
         self.notify(self)
-        asyncio.create_task(self._wake_agents())
+        task = asyncio.create_task(self._wake_agents())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
         return msg
 
     async def _wake_agents(self) -> None:

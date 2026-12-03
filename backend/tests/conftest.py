@@ -10,7 +10,7 @@ REPO_CONFIG = Path(__file__).resolve().parents[2] / "config.yml"
 
 def make_cfg(condition="3h", **durations) -> Config:
     """Valid config for `condition` with near-zero durations; keyword args override single durations."""
-    d ={"starting": 0.01, "chat": 0.05, "vote": 0.05, "round_result": 0.01,
+    d = {"starting": 0.01, "chat": 0.05, "vote": 0.05, "round_result": 0.01,
          "waiting_grace": 0.05, "min_wait": [0, 0]}
     d.update(durations)
     return Config.model_validate({

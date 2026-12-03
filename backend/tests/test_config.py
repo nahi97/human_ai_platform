@@ -7,7 +7,7 @@ from app.config import ConfigError, load_config
 
 def write(tmp_path, text):
     """Write `text` as config.yml in `tmp_path` and return its path."""
-    p =tmp_path / "config.yml"
+    p = tmp_path / "config.yml"
     p.write_text(text, encoding="utf-8")
     return p
 

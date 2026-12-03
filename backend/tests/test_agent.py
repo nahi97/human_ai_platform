@@ -173,7 +173,7 @@ async def test_ping_pong_guard():
 
 def test_scripted_reacts_to_mentions_and_uses_labels():
     """The scripted agent replies when mentioned, and its heuristic vote picks the volunteer."""
-    sc =Scripted("B")
+    sc = Scripted("B")
     msg = sc.message([{"from": "A", "text": "I think Player B should do it", "round": 1}], ["A", "C"])
     assert msg
     vote, reason = sc.vote([{"from": "A", "text": "I'd go with C", "round": 1},

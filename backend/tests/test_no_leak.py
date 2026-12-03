@@ -32,7 +32,7 @@ def walk(obj, path="$"):
 
 def assert_clean(payload, personas):
     """Fail if a payload has an unexpected key, a type word as a value, or any persona text."""
-    raw =json.dumps(payload)
+    raw = json.dumps(payload)
     for path, value in walk(payload):
         if isinstance(value, str):
             assert value not in FORBIDDEN_VALUES, f"{path} = {value!r}"
@@ -44,7 +44,7 @@ def assert_clean(payload, personas):
 @pytest.mark.parametrize("condition", ["3h", "2h1ai", "1h2ai"])
 async def test_no_type_leak_in_any_phase(condition):
     """Every snapshot in every phase, built and actually sent, carries no type or persona info."""
-    cfg =make_cfg(condition, chat=0.15, vote=0.15, round_result=0.05, starting=0.05)
+    cfg = make_cfg(condition, chat=0.15, vote=0.15, round_result=0.05, starting=0.05)
     personas = [p.name for p in cfg.ai.personas] + [p.style for p in cfg.ai.personas]
     m = Manager(cfg, NullDB())
     sockets = []
@@ -81,7 +81,7 @@ async def test_no_type_leak_in_any_phase(condition):
 
 async def test_waiting_snapshot_reveals_no_head_count():
     """The waiting room shows no players, label or deadline, so nobody can count who has arrived."""
-    m =Manager(make_cfg("3h", min_wait=[10, 10]), NullDB())
+    m = Manager(make_cfg("3h", min_wait=[10, 10]), NullDB())
     s, seat, _ = m.join(None)
     m.join(None)
     snap = build_snapshot(s, seat)

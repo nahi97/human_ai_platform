@@ -167,7 +167,7 @@ def load_config(path: str | Path | None = None, env: dict[str, str] | None = Non
     Raises:
         ConfigError: with a readable message naming the offending field.
     """
-    path =Path(path or os.environ.get("CONFIG_PATH", "config.yml"))
+    path = Path(path or os.environ.get("CONFIG_PATH", "config.yml"))
     env = dict(os.environ) if env is None else env
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
