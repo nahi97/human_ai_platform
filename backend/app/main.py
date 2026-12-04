@@ -13,6 +13,7 @@ from .ai.llm import LLM
 from .config import load_config
 from .db import DB
 from .lobby import Manager
+from .protocol import CLOSE_SESSION_ENDED, session_ended
 from .session import Seat, Session
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -39,6 +40,9 @@ async def lifespan(application: FastAPI):
     cfg = load_config()  # already validated by `python -m app`; raises ConfigError otherwise
     db = DB()
     await db.connect()
+    # Sessions left unfinished by the previous process can never finish: flag them for the researchers.
+    if (n := await db.mark_interrupted()):
+        log.warning("marked %d unfinished session(s) from before this start as interrupted", n)
     application.state.cfg = cfg
     application.state.db = db
     application.state.manager = Manager(cfg, db, build_agent_factory(cfg))
@@ -91,6 +95,10 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close(code=1008)
         return
     token = hello.get("token") if isinstance(hello.get("token"), str) else None
+    if (reason := await manager.ended_reason(token)):
+        await ws.send_json(session_ended(reason))
+        await ws.close(code=CLOSE_SESSION_ENDED)
+        return
 
     session, seat, new_token = manager.join(token)
     if new_token:

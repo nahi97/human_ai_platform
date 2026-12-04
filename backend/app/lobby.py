@@ -49,6 +49,13 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         session.occupy(seat, new_token)
         return session, seat, new_token
 
+    async def ended_reason(self, token: Optional[str]) -> Optional[str]:
+        """For a token this process does not know: "interrupted"/"finished" if its session (from before a
+        restart) cannot be rejoined, else None (new arrival). Known tokens never touch the DB."""
+        if not token or token in self.by_token:
+            return None
+        return await self.db.ended_session_status(token)
+
     # ----------------------------------------------------------- connections
     async def attach(self, session: Session, seat: Seat, ws: WebSocket) -> None:
         """Bind a socket to a seat and send it the current snapshot.

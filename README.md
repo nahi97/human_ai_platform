@@ -47,12 +47,14 @@ Inspect data: `docker compose exec mongo mongosh experiment`, then e.g. `db.sess
 
 ```bash
 cd backend && python -m venv .venv && .venv/Scripts/pip install -r requirements-dev.txt   # (bin/ on macOS/Linux)
-.venv/Scripts/python -m pytest -q                        # 51 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak
-.venv/Scripts/python -m pylint app tests ../scripts/simulate.py   # lint (config: pyproject.toml)
+.venv/Scripts/python -m pytest -q                        # 67 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart
+.venv/Scripts/python -m pylint app tests ../scripts/simulate.py ../scripts/load_test.py   # lint (config: pyproject.toml)
 # end-to-end against the running stack (start it with short durations first):
 CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up -d
 .venv/Scripts/python ../scripts/simulate.py --condition 1h2ai
 ```
+
+Load test (many parallel sessions, latency percentiles): see [docs/load-test.md](docs/load-test.md).
 
 ## How it works
 
@@ -66,7 +68,8 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
   timestamps sent with `server_now`, and the client corrects for clock skew.
 - **WebSocket protocol** ([backend/app/protocol.py](backend/app/protocol.py)): client sends
   `hello{token}`, `chat{text}`, `vote{target}`. Server sends `welcome{token}`, `snapshot`, `error`.
-  Close code `4001` means "opened in another tab".
+  Close code `4001` means "opened in another tab". Close code `4002` (after `session_ended{reason}`)
+  means the token's session, from before a server restart, cannot be rejoined.
 - **Blind condition.** Snapshots are built from a field whitelist and contain labels only. There is
   no participant type, persona, seat count, typing indicator or presence indicator. A test serializes
   every snapshot in every phase of every condition and fails on any type information.
@@ -88,6 +91,11 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
 - **Persistence.** Writes to MongoDB (`sessions`, `participants`, `messages`, `votes`, with
   timestamps; results are embedded in the session) go through one ordered async queue. A failed
   write is logged and never stops a session.
+- **Restarts.** Live state is in memory, so a restart ends running sessions. On startup the backend
+  marks every unfinished session `status: "interrupted"` (`interrupted_in` keeps whether it was
+  `waiting` or `running`). Participant docs store a SHA-256 hash of the token, so a participant who
+  comes back after the restart sees "session interrupted" or "session finished" instead of being
+  put into a new session. Someone who was only waiting gets a new seat.
 
 ## Key decisions & trade-offs
 
@@ -107,8 +115,10 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - The LLM path is tested against the real `anthropic` SDK with a mocked HTTP transport, but in
   development it was **not** run against the live API (no key available). Latency numbers are not
   measured yet: run with a key and `docker compose logs backend | grep "llm call"`.
-- Finished sessions stay in memory until the backend restarts. A restart also loses running
-  sessions; their DB records stay as `running`.
+- Finished sessions stay in memory until the backend restarts (~490 MB after 2,600 sessions in
+  the load test). A restart ends running sessions: they are marked `interrupted`, not resumed.
+- One process uses one CPU core, which saturates at roughly 700–1,500 parallel sessions
+  ([docs/load-test.md](docs/load-test.md)). The startup sweep assumes a single backend process.
 - A human who leaves mid-session is not replaced. Their seat goes silent and abstains.
 - Concealment depends on how human-like the AI's messages and timing are. That is not validated
   with real participants.
@@ -117,7 +127,8 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 
 - Measure LLM latency and tune pacing and the time cap from real data, then pilot with real
   participants to check whether people can spot the AI.
-- Shared state (Redis) for horizontal scaling. Session cleanup and recovery after a restart.
+- Shard sessions over several processes, with Redis for the shared lobby and timer ownership.
+  Drop finished sessions from memory. Resume (instead of only marking) sessions after a restart.
 - A data export script (CSV per collection) and a minimal researcher dashboard.
 - Frontend tests (Playwright) in CI, plus a CI workflow running pytest and simulate.py for all conditions.
 
@@ -130,6 +141,8 @@ backend/app/               config.py, session.py (state machine), lobby.py (seat
 backend/tests/             pytest suite
 frontend/src/              App.tsx (screens), ws.ts (connection, token, countdown)
 scripts/simulate.py        headless end-to-end check over WebSocket
+scripts/load_test.py       load test: many parallel sessions, latency percentiles
 docs/decisions.md          decisions + dev log
+docs/load-test.md          load test how-to and results
 ai_logs/                   AI tool usage
 ```

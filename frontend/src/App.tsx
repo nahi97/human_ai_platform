@@ -8,10 +8,18 @@ const RULE_TEXT: Record<string, string> = {
 };
 
 export default function App() {
-  const { snap, conn, error, skewMs, send } = useSession();
+  const { snap, conn, error, skewMs, endReason, send } = useSession();
 
   if (conn === "replaced") {
     return <Card title="Opened in another tab"><p>This study is now open in another tab. Please continue there.</p></Card>;
+  }
+  if (conn === "ended") {
+    return endReason === "finished"
+      ? <Card title="Session finished"><p>This session has already finished. Thank you for taking part.</p></Card>
+      : <Card title="Session interrupted">
+          <p>This session was stopped by a technical problem and cannot continue. Thank you for your time.</p>
+          <p className="muted">Please contact the research team.</p>
+        </Card>;
   }
   if (!snap) return <Card title="Connecting…"><p className="muted">One moment.</p></Card>;
 

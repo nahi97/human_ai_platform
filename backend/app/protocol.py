@@ -3,7 +3,10 @@ nothing about participant *type* (human/AI), personas or seat counts is included
 
 Client -> server:  {"type":"hello","token":str|null} | {"type":"chat","text":str} | {"type":"vote","target":"A"|"B"|"C"}
 Server -> client:  {"type":"welcome","token":str} | {"type":"snapshot",...} | {"type":"error","code":str,"message":str}
+                   | {"type":"session_ended","reason":"interrupted"|"finished"}
 Close code 4001: this seat was opened in another tab (the old tab must not reconnect).
+Close code 4002: the token belongs to a session from before a server restart that cannot be rejoined
+                 (it was interrupted mid-run, or it had finished); the client must not reconnect.
 """
 from __future__ import annotations
 
@@ -14,6 +17,12 @@ from .session import Phase, Seat, Session
 from .voting import LABELS
 
 CLOSE_REPLACED = 4001
+CLOSE_SESSION_ENDED = 4002
+
+
+def session_ended(reason: str) -> dict:
+    """Told to a participant whose session (from before a server restart) cannot be rejoined."""
+    return {"type": "session_ended", "reason": reason}
 
 
 def waiting_snapshot() -> dict:

@@ -22,10 +22,12 @@ export interface Snapshot {
   result: Result | null;
 }
 
-export type ConnState = "connecting" | "open" | "reconnecting" | "replaced";
+export type ConnState = "connecting" | "open" | "reconnecting" | "replaced" | "ended";
+export type EndReason = "interrupted" | "finished";
 
 const TOKEN_KEY = "participant_token"; // sessionStorage: one seat per tab
 const CLOSE_REPLACED = 4001;
+const CLOSE_SESSION_ENDED = 4002; // session from before a server restart: cannot be rejoined
 
 function readToken(): string | null {
   try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
@@ -39,6 +41,7 @@ export function useSession() {
   const [conn, setConn] = useState<ConnState>("connecting");
   const [error, setError] = useState<string | null>(null);
   const [skewMs, setSkewMs] = useState(0); // server clock - client clock
+  const [endReason, setEndReason] = useState<EndReason | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -63,10 +66,13 @@ export function useSession() {
           setSnap(msg);
           setError(null);
         } else if (msg.type === "error") setError(msg.message);
+        else if (msg.type === "session_ended") setEndReason(msg.reason);
       };
       ws.onclose = (ev) => {
         if (stopped) return;
         if (ev.code === CLOSE_REPLACED) { setConn("replaced"); return; } // never reconnect
+        // Keep the token: a refresh shows this message again instead of joining a new session.
+        if (ev.code === CLOSE_SESSION_ENDED) { setConn("ended"); return; }
         setConn("reconnecting");
         attempt += 1;
         retryTimer = window.setTimeout(connect, Math.min(500 * 2 ** attempt, 5000));
@@ -85,7 +91,7 @@ export function useSession() {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
   }, []);
 
-  return { snap, conn, error, skewMs, send };
+  return { snap, conn, error, skewMs, endReason, send };
 }
 
 /** Seconds left until `deadline` (server epoch seconds), corrected for clock skew. */

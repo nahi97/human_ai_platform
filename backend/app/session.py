@@ -19,7 +19,7 @@ from enum import Enum
 from typing import Callable, Optional, Protocol
 
 from .config import Config, Persona
-from .db import DB
+from .db import DB, hash_token
 from .voting import LABELS, decide, tally
 
 log = logging.getLogger("session")
@@ -168,6 +168,8 @@ class Session:  # pylint: disable=too-many-instance-attributes  # the state mach
             self.first_arrival = now
             lo, hi = self.cfg.durations.min_wait
             self.min_wait_until = now + self.rng.uniform(lo, hi)
+        # Lets a restarted server recognise this participant (see DB.ended_session_status).
+        self.db.update("participants", {"_id": seat.id}, {"$set": {"token_hash": hash_token(token)}})
         self.log_seat_event(seat, "seat_taken")
         self.maybe_start()
 

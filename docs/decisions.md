@@ -6,13 +6,15 @@ The spec says "no more than 2 hours" (§1) and "4-hour limit" (§4). I worked to
 
 | Check | How | Result |
 |---|---|---|
-| Unit/integration tests | `pytest` (51): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition | pass |
+| Unit/integration tests | `pytest` (67): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition, rejoin after restart (token hash, lookup mapping, slow/failing DB) | pass |
 | Leak test sensitivity | injected `seat.type` into the snapshot twice | test fails as it should |
 | End-to-end, all 3 conditions | `scripts/simulate.py` against the Docker stack with `CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0` | all reach RESULTS, clients agree on the Decision Maker |
 | Raw WebSocket payload | printed a DISCUSSION snapshot in 1h2ai | labels, text and timestamps only |
 | Real browser UI | headless Chromium (Playwright, dev-only, not in repo): 2 tabs in one context, chat, refresh, duplicate tab, vote, results; DOM + console scanned for type words | pass, no console output |
 | Minimum wait | lone human in 1h2ai with the default config | matched after 6.6 / 11.0 / 13.1 s |
 | Persistence | mongosh after runs | phases, participants + events, messages, votes (+ AI meta), results present |
+| Restart mid-session | `docker compose restart backend` with one finished, one mid-discussion and one waiting group, then rejoin with the old tokens | finished → `session_ended finished` + 4002, mid-discussion → `interrupted` + 4002, waiting → new seat; startup sweep marked the 2 unfinished sessions |
+| Load | `scripts/load_test.py`, up to 1,500 parallel sessions ([load-test.md](load-test.md)) | 700 sessions (2,100 clients) all finish, fanout p99 128 ms; one CPU core saturates beyond that |
 | LLM against the real API | — | **not run** (no key in the dev environment) |
 
 ## Decisions
@@ -26,6 +28,12 @@ Format: **Decision** — reason. *Trade-off.*
 - **Frontend host port configurable (`FRONTEND_PORT`, default 3000)** — my machine already had another container on 3000. *Docs must mention it.*
 - **TypeScript pinned to 5.9** — TS 7 (native compiler) is newest, but not worth debugging inside a 2 h box. *Not on the latest major.*
 - **`.env` optional in compose (`required: false`)** — reviewers without an API key can run with one command; AI seats fall back to the scripted agent.
+
+### Restarts and load (branch `load_test`)
+- **Mark unfinished sessions `interrupted` at startup instead of resuming them** — a half-run session is unusable for analysis anyway, and resuming needs the phase driver rewritten as a resumable state machine. *Participants in a running session lose it; researchers must decide whether that is acceptable.*
+- **Store a SHA-256 hash of the token, not the token** — enough to recognise a returning participant after a restart; a DB dump cannot be used to take over a seat. *One extra update per seat, plus a sparse index on `participants.token_hash`.*
+- **The rejoin lookup only runs for tokens the process does not know, with a 2 s cap** — known tokens (every normal reconnect) never touch the DB, and a slow DB degrades to "new arrival" instead of hanging the join. *If the DB is down after a restart, a returning participant gets a new seat.*
+- **The startup sweep assumes one backend process** — a second process starting would mark the first one's live sessions. *Must change (per-process ownership or leases) before running several backends.*
 
 ### Session logic
 - **Linear asyncio "driver" per session** (`STARTING → [DISCUSSION → VOTING → ROUND_RESULT]×R → RESULTS`) instead of an event table — the round loop reads like the spec and the deadline is the single timer. *Less flexible for non-linear designs.*
@@ -76,3 +84,7 @@ Format: **Decision** — reason. *Trade-off.*
 - **Frontend blanked as soon as the first chat message arrived** (found by a headless Playwright run; `pageerror: l is not a function`). `useEffect(() => endRef.current?.scrollIntoView(...))` returned the call's result to React as a "cleanup". Current Chromium's `scrollIntoView()` evidently returns a value, so React's cleanup call crashed the tree. Fix: block-bodied effect. Lesson: the WebSocket-level simulate script can't catch rendering bugs, so drive the real UI too.
 - **Own messages weren't right-aligned**: each message sat in a wrapper `<div>`, so `align-self` had no effect. Fix: keyed `Fragment`.
 - **LLM latency**: no API key was available in the dev environment, so the real API was **not** called and no latency numbers were collected yet. The request shape, parse, refusal, 529 and timeout handling are tested against the real SDK with a mocked HTTP transport. To measure: put a key in `.env`, run a session, `docker compose logs backend | grep "llm call"`.
+- **Six sessions were stuck at `status: "running"` in Mongo** from earlier backend restarts during development; the first startup sweep marked them `interrupted`. That is the data problem the sweep fixes.
+- **Load test stopped at exactly 508 participants from the Windows host**: clients 509+ never reached nginx (nginx counted 101 handshakes only for the first 508). Run from inside the Docker network, the same 900 participants all finished, so the cap is in the path from the Windows host into Docker (most likely Docker Desktop's port forwarding), not the app. Big tests now run in a container on the compose network.
+- **The load test's own report was misleading at first**: a client that timed out while *connecting* was reported as "no RESULTS within 300 s". Fix: each client tracks its stage, and failures name it.
+- **Memory is never released**: the idle backend stayed at ~490 MB after the load tests, because finished sessions are kept in `Manager.sessions` / `by_token` forever. Not fixed yet (see README, known limitations).

@@ -8,13 +8,22 @@ Writes go through ONE ordered queue drained by a single background task:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Optional
 
 from pymongo import AsyncMongoClient
 
 log = logging.getLogger("db")
+
+LOOKUP_TIMEOUT = 2.0  # seconds; a slow or missing DB must not hold up a joining participant
+
+
+def hash_token(token: str) -> str:
+    """SHA-256 of a participant token. Only the hash is stored, so a DB dump cannot take over a seat."""
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 class DB:
@@ -56,6 +65,58 @@ class DB:
             return True
         except Exception:  # pylint: disable=broad-exception-caught  # any failure just means "unhealthy"
             return False
+
+    async def mark_interrupted(self) -> int:
+        """Startup sweep: flag sessions the previous server process left unfinished; returns how many.
+
+        Their timers and live state died with that process, so they can never finish. `status` becomes
+        "interrupted" and `interrupted_in` keeps the old status ("waiting" or "running"). Also creates the
+        `token_hash` index used by `ended_session_status`. Returns 0 if MongoDB is unreachable.
+        Only correct with ONE backend process: a second process starting up would flag the live
+        sessions of the first.
+        """
+        if self.db is None:
+            return 0
+        try:
+            await self.db["participants"].create_index("token_hash", sparse=True)
+            res = await self.db["sessions"].update_many(
+                {"status": {"$in": ["waiting", "running"]}},
+                [{"$set": {"interrupted_in": "$status", "status": "interrupted",
+                           "interrupted_detected_at": datetime.now(timezone.utc)}}],
+            )
+            return res.modified_count
+        except Exception as e:  # pylint: disable=broad-exception-caught  # the app must start without a DB
+            log.error("startup sweep for unfinished sessions failed: %s", e)
+            return 0
+
+    async def ended_session_status(self, token: str) -> Optional[str]:
+        """Why the session behind `token` (one this process does not know) can no longer be joined.
+
+        "interrupted" if it was running when the previous server process stopped, "finished" if it
+        completed, else None: unknown token, a session that was only waiting, or the DB is unreachable
+        or slower than LOOKUP_TIMEOUT. None means "treat as a new arrival".
+        """
+        if self.db is None:
+            return None
+        try:
+            doc = await asyncio.wait_for(self._session_of_token(token), timeout=LOOKUP_TIMEOUT)
+        except Exception as e:  # pylint: disable=broad-exception-caught  # lookup failure: fall back to a new seat
+            log.warning("token lookup failed: %s", e)
+            return None
+        if doc is None:
+            return None
+        if doc.get("status") == "finished":
+            return "finished"
+        if doc.get("status") == "interrupted" and doc.get("interrupted_in") == "running":
+            return "interrupted"
+        return None
+
+    async def _session_of_token(self, token: str) -> Optional[dict]:
+        """The session doc's status fields for the participant holding `token`, or None."""
+        p = await self.db["participants"].find_one({"token_hash": hash_token(token)}, {"session_id": 1})
+        if p is None:
+            return None
+        return await self.db["sessions"].find_one({"_id": p["session_id"]}, {"status": 1, "interrupted_in": 1})
 
     async def _drain(self) -> None:
         """Writer task: apply queued writes one at a time, in order; log failures, never raise."""
