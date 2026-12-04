@@ -27,7 +27,7 @@ Conditions are presets in [config.yml](config.yml): `3h` (3 humans), `2h1ai`, `1
   mounted into the container, so no rebuild is needed.
 - Or override per run: `CONDITION=1h2ai docker compose up`.
 
-Fast test runs: `CHAT_SECONDS`, `VOTE_SECONDS` and `MIN_WAIT_SECONDS` override durations, e.g.
+Fast test runs: `CHAT_SECONDS`, `VOTE_SECONDS`, `MIN_WAIT_SECONDS` and `RESULTS_KEEP_SECONDS` override durations, e.g.
 `CONDITION=3h CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up`.
 An invalid config stops the backend with a one-line `CONFIG ERROR` that names the field.
 
@@ -47,7 +47,7 @@ Inspect data: `docker compose exec mongo mongosh experiment`, then e.g. `db.sess
 
 ```bash
 cd backend && python -m venv .venv && .venv/Scripts/pip install -r requirements-dev.txt   # (bin/ on macOS/Linux)
-.venv/Scripts/python -m pytest -q                        # 67 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart
+.venv/Scripts/python -m pytest -q                        # 72 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart
 .venv/Scripts/python -m pylint app tests ../scripts/simulate.py ../scripts/load_test.py   # lint (config: pyproject.toml)
 # end-to-end against the running stack (start it with short durations first):
 CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up -d
@@ -96,6 +96,9 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
   `waiting` or `running`). Participant docs store a SHA-256 hash of the token, so a participant who
   comes back after the restart sees "session interrupted" or "session finished" instead of being
   put into a new session. Someone who was only waiting gets a new seat.
+- **Memory cleanup.** A finished session stays in memory for `durations.results_keep` (600 s), so
+  a refresh still shows the results. Then it is dropped; a participant who comes back later sees
+  "session finished" (looked up in MongoDB).
 
 ## Key decisions & trade-offs
 
@@ -115,8 +118,7 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - The LLM path is tested against the real `anthropic` SDK with a mocked HTTP transport, but in
   development it was **not** run against the live API (no key available). Latency numbers are not
   measured yet: run with a key and `docker compose logs backend | grep "llm call"`.
-- Finished sessions stay in memory until the backend restarts (~490 MB after 2,600 sessions in
-  the load test). A restart ends running sessions: they are marked `interrupted`, not resumed.
+- A restart ends running sessions: they are marked `interrupted`, not resumed.
 - One process uses one CPU core, which saturates at roughly 700–1,500 parallel sessions
   ([docs/load-test.md](docs/load-test.md)). The startup sweep assumes a single backend process.
 - A human who leaves mid-session is not replaced. Their seat goes silent and abstains.
@@ -128,7 +130,7 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - Measure LLM latency and tune pacing and the time cap from real data, then pilot with real
   participants to check whether people can spot the AI.
 - Shard sessions over several processes, with Redis for the shared lobby and timer ownership.
-  Drop finished sessions from memory. Resume (instead of only marking) sessions after a restart.
+  Resume (instead of only marking) sessions after a restart.
 - A data export script (CSV per collection) and a minimal researcher dashboard.
 - Frontend tests (Playwright) in CI, plus a CI workflow running pytest and simulate.py for all conditions.
 

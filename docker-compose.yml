@@ -23,6 +23,7 @@ services:
       CHAT_SECONDS: ${CHAT_SECONDS:-}
       VOTE_SECONDS: ${VOTE_SECONDS:-}
       MIN_WAIT_SECONDS: ${MIN_WAIT_SECONDS:-}
+      RESULTS_KEEP_SECONDS: ${RESULTS_KEEP_SECONDS:-}
     volumes:
       - ./config.yml:/config/config.yml:ro
     depends_on:

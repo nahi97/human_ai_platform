@@ -6,6 +6,7 @@
 #   CHAT_SECONDS      -> durations.chat
 #   VOTE_SECONDS      -> durations.vote
 #   MIN_WAIT_SECONDS  -> durations.min_wait (fixed value, e.g. 0 for test runs)
+#   RESULTS_KEEP_SECONDS -> durations.results_keep
 
 active_condition: 2h1ai
 
@@ -25,6 +26,8 @@ durations:            # seconds
   round_result: 8     # anonymous tally shown between rounds
   waiting_grace: 5    # a waiting human who disconnects keeps the seat this long
   min_wait: [6, 15]   # randomized minimum waiting time from first human's arrival
+  results_keep: 600   # a finished session stays in memory this long (a refresh shows the results),
+                      # then is dropped; returning participants then see "session finished"
 
 # Feedback between rounds: "tally" = anonymous vote counts, "none" = no feedback
 feedback: tally

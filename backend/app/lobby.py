@@ -28,6 +28,7 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         self.sockets: dict[str, WebSocket] = {}              # seat.id -> current socket
         self._flush: dict[str, asyncio.Task] = {}
         self._dirty: set[str] = set()
+        self._forget: dict[str, asyncio.Task] = {}          # session.id -> removal pending after RESULTS
 
     # ------------------------------------------------------------ seat routing
     def join(self, token: Optional[str]) -> tuple[Session, Seat, Optional[str]]:
@@ -103,11 +104,40 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
 
     # ------------------------------------------------------------- broadcast
     def notify(self, session: Session) -> None:
-        """Called by sessions after every state change; coalesces into one flush."""
+        """Called by sessions after every state change; coalesces into one flush.
+
+        Once a session reaches RESULTS, its removal from memory is scheduled (see `_forget_later`).
+        """
         self._dirty.add(session.id)
         task = self._flush.get(session.id)
         if task is None or task.done():
             self._flush[session.id] = asyncio.create_task(self._flush_session(session))
+        if session.phase == Phase.RESULTS and session.id not in self._forget:
+            self._forget[session.id] = asyncio.create_task(self._forget_later(session))
+
+    async def _forget_later(self, session: Session) -> None:
+        """Wait `results_keep` seconds after RESULTS (a refresh still shows the results), then forget."""
+        await asyncio.sleep(self.cfg.durations.results_keep)
+        self.forget(session)
+
+    def forget(self, session: Session) -> None:
+        """Drop a finished session from memory so a long-running server does not grow with every session.
+
+        Its data is already in MongoDB. A participant who comes back later is an unknown token, so
+        `ended_reason` finds the finished session in the DB and the client shows "session finished".
+        A socket still open on the results page keeps working; its later `detach` is a no-op.
+        """
+        session.stop()
+        if session in self.sessions:
+            self.sessions.remove(session)
+        for seat in session.seats:
+            if seat.token:
+                self.by_token.pop(seat.token, None)
+            self.sockets.pop(seat.id, None)
+        self._flush.pop(session.id, None)
+        self._dirty.discard(session.id)
+        self._forget.pop(session.id, None)
+        log.info("session %s removed from memory (%d in memory)", session.id[:8], len(self.sessions))
 
     async def _flush_session(self, session: Session) -> None:
         """Send a snapshot to every human seat; repeat while new changes arrived during the send."""
@@ -126,6 +156,8 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
             log.debug("send failed: %s", e)
 
     def shutdown(self) -> None:
-        """Stop every session's tasks (server shutdown)."""
+        """Stop every session's tasks and pending removals (server shutdown)."""
         for s in self.sessions:
             s.stop()
+        for t in self._forget.values():
+            t.cancel()

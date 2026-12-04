@@ -6,7 +6,7 @@ The spec says "no more than 2 hours" (§1) and "4-hour limit" (§4). I worked to
 
 | Check | How | Result |
 |---|---|---|
-| Unit/integration tests | `pytest` (67): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition, rejoin after restart (token hash, lookup mapping, slow/failing DB) | pass |
+| Unit/integration tests | `pytest` (72): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition, rejoin after restart (token hash, lookup mapping, slow/failing DB) | pass |
 | Leak test sensitivity | injected `seat.type` into the snapshot twice | test fails as it should |
 | End-to-end, all 3 conditions | `scripts/simulate.py` against the Docker stack with `CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0` | all reach RESULTS, clients agree on the Decision Maker |
 | Raw WebSocket payload | printed a DISCUSSION snapshot in 1h2ai | labels, text and timestamps only |
@@ -33,6 +33,7 @@ Format: **Decision** — reason. *Trade-off.*
 - **Mark unfinished sessions `interrupted` at startup instead of resuming them** — a half-run session is unusable for analysis anyway, and resuming needs the phase driver rewritten as a resumable state machine. *Participants in a running session lose it; researchers must decide whether that is acceptable.*
 - **Store a SHA-256 hash of the token, not the token** — enough to recognise a returning participant after a restart; a DB dump cannot be used to take over a seat. *One extra update per seat, plus a sparse index on `participants.token_hash`.*
 - **The rejoin lookup only runs for tokens the process does not know, with a 2 s cap** — known tokens (every normal reconnect) never touch the DB, and a slow DB degrades to "new arrival" instead of hanging the join. *If the DB is down after a restart, a returning participant gets a new seat.*
+- **Drop finished sessions from memory `results_keep` (600 s) after RESULTS** — the load test showed memory growing with every session ever run. Ten minutes keeps a refresh on the results page working; after that the DB lookup from the restart work answers "session finished". *Without a DB, a returning participant gets a new seat instead.*
 - **The startup sweep assumes one backend process** — a second process starting would mark the first one's live sessions. *Must change (per-process ownership or leases) before running several backends.*
 
 ### Session logic
@@ -87,4 +88,5 @@ Format: **Decision** — reason. *Trade-off.*
 - **Six sessions were stuck at `status: "running"` in Mongo** from earlier backend restarts during development; the first startup sweep marked them `interrupted`. That is the data problem the sweep fixes.
 - **Load test stopped at exactly 508 participants from the Windows host**: clients 509+ never reached nginx (nginx counted 101 handshakes only for the first 508). Run from inside the Docker network, the same 900 participants all finished, so the cap is in the path from the Windows host into Docker (most likely Docker Desktop's port forwarding), not the app. Big tests now run in a container on the compose network.
 - **The load test's own report was misleading at first**: a client that timed out while *connecting* was reported as "no RESULTS within 300 s". Fix: each client tracks its stage, and failures name it.
-- **Memory is never released**: the idle backend stayed at ~490 MB after the load tests, because finished sessions are kept in `Manager.sessions` / `by_token` forever. Not fixed yet (see README, known limitations).
+- **Memory is never released**: the idle backend stayed at ~490 MB after the load tests, because finished sessions are kept in `Manager.sessions` / `by_token` forever. Fix: `Manager.forget()` after `results_keep`; three 500-session runs then levelled off at 265 MB with 0 sessions left in memory ([load-test.md](load-test.md)).
+- **Flaky leak test** (showed up while testing the memory fix, ~1 run in 5): the test config's persona texts were `p1`/`s1`/`s2`, and the leak test searches every payload for them, including the random `welcome` token, which sometimes contains `s2` by chance. Fix: persona texts with spaces, which a URL-safe token never contains; 15/15 runs pass.

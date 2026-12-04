@@ -59,10 +59,9 @@ Snapshots averaged 2.3 KB (max 4.7 KB).
    arrive after the phase ended (`chat_closed` errors), and new participants time out while
    connecting. Spreading sessions over more processes (sharding by session, then Redis for the
    shared lobby) is what removes this limit.
-3. **Memory is never given back.** After all runs the idle backend still used ~490 MB, because
-   finished sessions stay in `Manager.sessions` and `Manager.by_token` forever. A long-running
-   server grows with every session it has ever run. Fix: drop a session from memory some time
-   after RESULTS.
+3. **Memory was never given back (fixed, see below).** After all runs the idle backend still used
+   ~490 MB, because finished sessions stayed in `Manager.sessions` and `Manager.by_token` forever.
+   A long-running server grew with every session it had ever run.
 4. **Windows test-setup limit, not an app limit.** From the Windows host, exactly 508 participants
    connected and the rest never reached nginx. From inside the Docker network, the same 900 all
    finished. So the cap is in the path from the Windows host into Docker, most likely Docker
@@ -70,3 +69,21 @@ Snapshots averaged 2.3 KB (max 4.7 KB).
    Run big tests from inside the Docker network (or from another machine).
 5. **Snapshots stay small.** Sending the full state on every change costs about 2–5 KB per update
    for a 2-round session, so full snapshots are not a problem at this size.
+
+## After the memory fix (2026-12-04)
+
+Finished sessions are now dropped from memory `results_keep` seconds after RESULTS. Check: backend
+started with `RESULTS_KEEP_SECONDS=5`, then three identical runs of 500 sessions (1,500
+participants) from inside the Docker network.
+
+| | Backend memory | Sessions in memory afterwards (log) | fanout p95 (ms) |
+|---|---:|---:|---:|
+| start | 90 MB | – | – |
+| after run 1 | 223 MB | 0 | 8.7 |
+| after run 2 | 265 MB | 0 | 412 |
+| after run 3 | 265 MB | 0 | 8.0 |
+
+Memory now levels off instead of growing with every run. It does not drop back to 90 MB because
+Python keeps freed memory for reuse instead of returning it to the operating system, so the
+number shows the busiest moment, not what is currently used. All 1,500 participants finished in every run.
+Run 2's latency spike did not repeat in run 3; its cause is unknown.

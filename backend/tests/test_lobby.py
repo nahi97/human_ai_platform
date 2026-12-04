@@ -117,3 +117,64 @@ async def test_duplicate_tab_replaces_old_socket():
     m.detach(sess, seat, old_ws)                      # old socket's handler exits
     assert m.sockets[seat.id] is new_ws and seat.connected
     m.shutdown()
+
+
+async def play_to_results(m):
+    """Fill one 3-human session and wait until it reaches RESULTS (no chat, no votes)."""
+    joined = [await connect(m) for _ in range(3)]
+    session = joined[0][0]
+    for _ in range(200):
+        if session.phase == Phase.RESULTS:
+            break
+        await asyncio.sleep(0.01)
+    assert session.phase == Phase.RESULTS
+    return session, joined
+
+
+async def test_finished_session_is_kept_then_forgotten():
+    """A refresh during `results_keep` still shows the session; afterwards it is gone from memory."""
+    m = Manager(make_cfg("3h", results_keep=0.15), NullDB())
+    session, joined = await play_to_results(m)
+    _, seat, tok, _ = joined[0]
+    again = await connect(m, tok)                          # refresh on the results page
+    assert again[0] is session and again[1] is seat
+    await asyncio.sleep(0.3)
+    assert session not in m.sessions
+    assert all(t not in m.by_token for _, _, t, _ in joined)
+    assert all(s.id not in m.sockets for s in session.seats)
+    assert session.id not in m._flush and session.id not in m._forget   # pylint: disable=protected-access  # check nothing is left behind
+    m.shutdown()
+
+
+async def test_socket_closing_after_forget_is_harmless():
+    """A results page still open when its session is forgotten can close without errors."""
+    m = Manager(make_cfg("3h", results_keep=0.01), NullDB())
+    session, joined = await play_to_results(m)
+    await asyncio.sleep(0.05)
+    assert session not in m.sessions
+    for sess, seat, _, ws in joined:
+        m.detach(sess, seat, ws)                           # no KeyError, nothing re-added
+    assert not m.sockets
+    m.shutdown()
+
+
+async def test_forgotten_token_is_a_new_arrival_without_db():
+    """Without a DB to say "finished", a token of a forgotten session simply gets a new seat."""
+    m = Manager(make_cfg("3h", results_keep=0.01), NullDB())
+    session, joined = await play_to_results(m)
+    await asyncio.sleep(0.05)
+    assert await m.ended_reason(joined[0][2]) is None
+    back = await connect(m, joined[0][2])
+    assert back[0] is not session and back[2] != joined[0][2]
+    m.shutdown()
+
+
+async def test_shutdown_cancels_pending_removals():
+    """Server shutdown does not leave removal timers running."""
+    m = Manager(make_cfg("3h", results_keep=60), NullDB())
+    await play_to_results(m)
+    pending = list(m._forget.values())                    # pylint: disable=protected-access  # inspect the timers
+    assert pending
+    m.shutdown()
+    await asyncio.sleep(0)
+    assert all(t.cancelled() or t.done() for t in pending)

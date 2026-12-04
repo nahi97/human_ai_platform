@@ -19,7 +19,10 @@ def make_cfg(condition="3h", **durations) -> Config:
         "rounds": 2,
         "durations": d,
         "feedback": "tally",
-        "ai": {"personas": [{"name": "p1", "style": "s1"}, {"name": "p2", "style": "s2"}]},
+        # Persona texts contain spaces, so they can never appear by chance inside a random token
+        # (the leak test searches every payload for them).
+        "ai": {"personas": [{"name": "test persona one", "style": "style one"},
+                            {"name": "test persona two", "style": "style two"}]},
     })
 
 

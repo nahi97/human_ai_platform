@@ -34,6 +34,8 @@ class Durations(Strict):
     round_result: float = Field(8, ge=0)
     waiting_grace: float = Field(5, ge=0)
     min_wait: tuple[float, float] = (6, 15)
+    # A finished session stays in memory this long (a refresh still shows the results), then is dropped.
+    results_keep: float = Field(600, ge=0)
 
     _v_min_wait = field_validator("min_wait")(_check_range)
 
@@ -132,6 +134,7 @@ ENV_OVERRIDES = {
     "CHAT_SECONDS": ("durations", "chat"),
     "VOTE_SECONDS": ("durations", "vote"),
     "MIN_WAIT_SECONDS": ("durations", "min_wait"),
+    "RESULTS_KEEP_SECONDS": ("durations", "results_keep"),
 }
 
 

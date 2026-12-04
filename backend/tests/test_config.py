@@ -31,6 +31,12 @@ def test_env_overrides(cond, humans):
     assert cfg.durations.min_wait == (0, 0)
 
 
+def test_results_keep_env_override():
+    """RESULTS_KEEP_SECONDS overrides how long a finished session stays in memory (default 600)."""
+    assert load_config(REPO_CONFIG, env={}).durations.results_keep == 600
+    assert load_config(REPO_CONFIG, env={"RESULTS_KEEP_SECONDS": "5"}).durations.results_keep == 5
+
+
 def test_empty_env_values_are_ignored():
     """An empty variable (e.g. `CONDITION=` passed through by compose) keeps the config.yml value."""
     cfg = load_config(REPO_CONFIG, env={"CONDITION": "", "CHAT_SECONDS": ""})
