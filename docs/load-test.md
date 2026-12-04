@@ -1,0 +1,72 @@
+# Load test
+
+`scripts/load_test.py` starts many fake participants over WebSocket and measures how fast the server
+answers. Each fake human joins, sends a chat line about every 3 s during DISCUSSION, votes in every
+VOTING phase, and stops at RESULTS.
+
+## How to run
+
+```bash
+# short phases so a session takes about a minute; 3 humans per session = the most socket traffic
+CONDITION=3h CHAT_SECONDS=20 VOTE_SECONDS=5 MIN_WAIT_SECONDS=0 docker compose up -d --build
+
+# from the host (fine up to ~500 participants on Docker Desktop for Windows, see below)
+backend/.venv/Scripts/python scripts/load_test.py --condition 3h --sessions 50
+
+# from inside the Docker network (no host port forwarding in the way)
+docker run --rm --network human_ai_platform_default -v "$PWD/scripts:/s:ro" python:3.13-slim \
+  sh -c "pip install -q websockets==17.4 && python /s/load_test.py --condition 3h --sessions 300 --url ws://frontend/ws"
+```
+
+Watch the server meanwhile with `docker stats`. The load generator shares the machine's CPU with
+the server, so the numbers are an upper bound on latency.
+
+What it measures, in milliseconds:
+
+| Metric | From | To |
+|---|---|---|
+| join | opening the socket and sending `hello` | the first snapshot |
+| echo | sending a chat line | the sender's own next snapshot containing it |
+| fanout | sending a chat line | another member of the same session seeing it |
+| vote | sending a vote | the first snapshot that reflects it |
+
+## Results (2026-12-03)
+
+Machine: Windows 11, Docker Desktop, 12 logical CPUs. Stack as in `docker-compose.yml`,
+condition `3h`, 2 rounds, chat 20 s, vote 5 s. Every participant chats about every 3 s, which is
+far more than a real participant would.
+
+| Sessions | Participants | Finished | fanout p50 / p95 / p99 (ms) | join p99 (ms) | Backend CPU (peak) | Run from |
+|---:|---:|---:|---|---:|---:|---|
+| 10 | 30 | 30 | 2.5 / 3.7 / 4.8 | 92 | – | host |
+| 50 | 150 | 150 | 2.9 / 5.5 / 8.4 | 95 | 18 % | host |
+| 150 | 450 | 450 | 3.1 / 7.0 / 14.0 | 66 | 55 % | host |
+| 300 | 900 | **507** | 3.3 / 7.6 / 12.9 | 46 | 69 % | host |
+| 300 | 900 | 900 | 2.0 / 4.9 / 10.2 | 105 | – | Docker network |
+| 700 | 2,100 | 2,100 | 4.7 / 62 / 128 | 663 | **100 %** | Docker network |
+| 1,500 | 4,500 | **3,618** | 392 / 1,619 / 1,924 | 6,670 | **100 %** | Docker network |
+
+Snapshots averaged 2.3 KB (max 4.7 KB).
+
+## What this shows
+
+1. **The app is far from its limit for real experiments.** 700 parallel sessions (2,100 people)
+   all finished, with chat lines arriving in under 130 ms for 99 % of messages. A real study runs a
+   handful of sessions at a time.
+2. **The real limit is one CPU core.** The backend is a single Python process, and Python runs
+   one thread at a time, so it tops out at 100 % of one core (`docker stats` shows 100 %, not
+   1200 %). Past that point, everything slows down together: chat lines take seconds, some
+   arrive after the phase ended (`chat_closed` errors), and new participants time out while
+   connecting. Spreading sessions over more processes (sharding by session, then Redis for the
+   shared lobby) is what removes this limit.
+3. **Memory is never given back.** After all runs the idle backend still used ~490 MB, because
+   finished sessions stay in `Manager.sessions` and `Manager.by_token` forever. A long-running
+   server grows with every session it has ever run. Fix: drop a session from memory some time
+   after RESULTS.
+4. **Windows test-setup limit, not an app limit.** From the Windows host, exactly 508 participants
+   connected and the rest never reached nginx. From inside the Docker network, the same 900 all
+   finished. So the cap is in the path from the Windows host into Docker, most likely Docker
+   Desktop's port forwarding.
+   Run big tests from inside the Docker network (or from another machine).
+5. **Snapshots stay small.** Sending the full state on every change costs about 2–5 KB per update
+   for a 2-round session, so full snapshots are not a problem at this size.
