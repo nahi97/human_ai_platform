@@ -1,5 +1,7 @@
 -r requirements.txt
 pytest==9.2.0
 pytest-asyncio==1.5.0
+fakeredis==2.41.0
+lupa==2.8              # lets fakeredis run the Lua script in app/shared.py
 websockets==17.4
 pylint==4.1.4

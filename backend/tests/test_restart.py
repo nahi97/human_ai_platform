@@ -113,5 +113,5 @@ async def test_slow_lookup_falls_back_to_new_arrival(monkeypatch):
 async def test_without_a_db_nothing_is_marked_or_blocked():
     """Before connect() (or in tests) the sweep is a no-op and every token counts as new."""
     db = NullDB()
-    assert await db.mark_interrupted() == 0
+    assert await db.mark_interrupted("w1") == 0
     assert await db.ended_session_status("t") is None

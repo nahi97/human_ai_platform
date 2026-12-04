@@ -11,5 +11,6 @@ except ConfigError as e:
     print(f"CONFIG ERROR: {e}", file=sys.stderr)
     sys.exit(1)
 
-# One worker on purpose: sessions live in process memory (multi-worker would need Redis etc.).
+# One uvicorn worker per process on purpose: a session lives in this process's memory. To scale, run
+# more backend containers with their own WORKER_ID and a shared Redis (see app/shared.py).
 uvicorn.run("app.main:app", host="0.0.0.0", port=8000, workers=1)

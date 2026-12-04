@@ -1,5 +1,5 @@
-# Experiment configuration. Mounted into the backend container: edit, then
-# `docker compose restart backend` (no rebuild needed).
+# Experiment configuration. Mounted into every backend container: edit, then
+# `docker compose restart backend-w1 backend-w2` (no rebuild needed).
 #
 # Env overrides (take precedence over this file):
 #   CONDITION         -> active_condition

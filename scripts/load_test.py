@@ -9,7 +9,7 @@ many fake humans make up one session. Each fake human chats every --chat-interva
 DISCUSSION and votes in every VOTING phase, until RESULTS.
 
 Measured, in milliseconds on this machine's clock (send and receive happen here, so no clock skew):
-  join    open the socket and send hello -> first snapshot arrives
+  join    open the socket and send hello -> first snapshot arrives (including a redirect hop)
   echo    send a chat line -> own next snapshot contains it
   fanout  send a chat line -> another member of the same session sees it
   vote    send a vote -> first snapshot that reflects it (or shows the phase has moved on)
@@ -48,6 +48,7 @@ class Stats:  # pylint: disable=too-many-instance-attributes  # one list per met
     server_errors: Counter = field(default_factory=Counter)
     failures: list[str] = field(default_factory=list)
     finished: int = 0
+    redirects: int = 0
     sent_at: dict[str, tuple[float, str]] = field(default_factory=dict)   # chat text -> (send time, sender)
 
 
@@ -69,6 +70,7 @@ class FakeHuman:  # pylint: disable=too-few-public-methods,too-many-instance-att
         self.next_chat = 0.0
         self.chat_no = 0
         self.stage = "waiting for its ramp-up slot"   # where it got stuck, for the failure report
+        self.joined = False
 
     async def run(self, start_delay: float) -> None:
         """Wait for its slot in the ramp-up, then play one session; failures are recorded, not raised."""
@@ -82,13 +84,27 @@ class FakeHuman:  # pylint: disable=too-few-public-methods,too-many-instance-att
             self.stats.failures.append(f"{self.name}: {type(e).__name__} while {self.stage}: {e}")
 
     async def _play(self) -> None:
-        """Socket loop: wait for the next snapshot or the next chat tick, whichever comes first."""
+        """Connect, following redirects to the worker that holds the seat (like the browser does)."""
         t0 = now_ms()
+        url, token = self.args.url, None
+        for _ in range(4):
+            hop = await self._connection(url, token, t0)
+            if hop is None:
+                return
+            token, worker = hop
+            self.stats.redirects += 1
+            url = f"{self.args.url.rstrip('/')}/{worker}"
+        raise RuntimeError("redirected too often")
+
+    async def _connection(self, url: str, token: str | None, t0: float) -> tuple[str | None, str] | None:
+        """One socket: wait for the next snapshot or chat tick, whichever comes first.
+
+        Returns None at RESULTS, or (token, worker) when the server redirects this client.
+        """
         self.stage = "connecting"
-        async with websockets.connect(self.args.url, max_size=None) as ws:
+        async with websockets.connect(url, max_size=None) as ws:
             self.stage = "waiting for the first snapshot"
-            await ws.send(json.dumps({"type": "hello", "token": None}))
-            first = True
+            await ws.send(json.dumps({"type": "hello", "token": token}))
             phase = ""
             while True:
                 wait = None
@@ -100,18 +116,22 @@ class FakeHuman:  # pylint: disable=too-few-public-methods,too-many-instance-att
                     await self._chat(ws)
                     continue
                 msg = json.loads(raw)
-                if msg["type"] == "error":
+                if msg["type"] == "welcome":
+                    token = msg["token"]
+                elif msg["type"] == "redirect":
+                    return token, msg["worker"]
+                elif msg["type"] == "error":
                     self.stats.server_errors[msg.get("code", "?")] += 1
                 if msg["type"] != "snapshot":
                     continue
-                if first:
+                if not self.joined:
                     self.stats.join.append(now_ms() - t0)
-                    first = False
+                    self.joined = True
                 self.stats.sizes.append(len(raw))
                 phase = msg["phase"]
                 self.stage = f"in phase {phase}"
                 if await self._on_snapshot(ws, msg):
-                    return
+                    return None
 
     async def _chat(self, ws) -> None:
         """Send one uniquely numbered chat line and schedule the next one."""
@@ -172,6 +192,8 @@ def report(stats: Stats, clients: int, sessions: int, wall: float) -> None:
     if stats.sizes:
         print(f"snapshots received {len(stats.sizes)} ({len(stats.sizes) / wall:.0f}/s), "
               f"size mean {sum(stats.sizes) / len(stats.sizes) / 1024:.1f} KB, max {max(stats.sizes) / 1024:.1f} KB")
+    if stats.redirects:
+        print(f"redirects to another worker: {stats.redirects} (join time includes the extra hop)")
     if stats.server_errors:
         print(f"server error messages: {dict(stats.server_errors)}")
     for f in stats.failures[:10]:

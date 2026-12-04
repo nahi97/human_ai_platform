@@ -66,21 +66,22 @@ class DB:
         except Exception:  # pylint: disable=broad-exception-caught  # any failure just means "unhealthy"
             return False
 
-    async def mark_interrupted(self) -> int:
-        """Startup sweep: flag sessions the previous server process left unfinished; returns how many.
+    async def mark_interrupted(self, worker: str) -> int:
+        """Startup sweep: flag sessions this worker's previous run left unfinished; returns how many.
 
         Their timers and live state died with that process, so they can never finish. `status` becomes
-        "interrupted" and `interrupted_in` keeps the old status ("waiting" or "running"). Also creates the
-        `token_hash` index used by `ended_session_status`. Returns 0 if MongoDB is unreachable.
-        Only correct with ONE backend process: a second process starting up would flag the live
-        sessions of the first.
+        "interrupted" and `interrupted_in` keeps the old status ("waiting" or "running"). Only sessions of
+        `worker` (or with no worker recorded, from before workers existed) are touched, so a worker
+        starting up never flags another worker's live sessions. Also creates the `token_hash` index used
+        by `ended_session_status`. Returns 0 if MongoDB is unreachable.
         """
         if self.db is None:
             return 0
         try:
             await self.db["participants"].create_index("token_hash", sparse=True)
             res = await self.db["sessions"].update_many(
-                {"status": {"$in": ["waiting", "running"]}},
+                {"status": {"$in": ["waiting", "running"]},
+                 "$or": [{"worker": worker}, {"worker": None}]},   # None also matches a missing field
                 [{"$set": {"interrupted_in": "$status", "status": "interrupted",
                            "interrupted_detected_at": datetime.now(timezone.utc)}}],
             )

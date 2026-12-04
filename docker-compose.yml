@@ -1,3 +1,26 @@
+# Settings shared by every backend worker (YAML anchor, merged into backend-w1/backend-w2 below).
+x-backend: &backend
+  build: ./backend
+  env_file:
+    - path: .env
+      required: false
+  environment: &backend-env
+    MONGO_URI: mongodb://mongo:27017
+    REDIS_URL: redis://redis:6379/0
+    CONFIG_PATH: /config/config.yml
+    CONDITION: ${CONDITION:-}
+    CHAT_SECONDS: ${CHAT_SECONDS:-}
+    VOTE_SECONDS: ${VOTE_SECONDS:-}
+    MIN_WAIT_SECONDS: ${MIN_WAIT_SECONDS:-}
+    RESULTS_KEEP_SECONDS: ${RESULTS_KEEP_SECONDS:-}
+  volumes:
+    - ./config.yml:/config/config.yml:ro
+  depends_on:
+    mongo:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
 services:
   mongo:
     image: mongo:8
@@ -11,31 +34,36 @@ services:
       timeout: 5s
       retries: 10
 
-  backend:
-    build: ./backend
-    env_file:
-      - path: .env
-        required: false
+  redis:
+    image: redis:8.2-alpine
+    # Shared waiting room for the backend workers (see backend/app/shared.py). Not published.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Two backend workers. Each runs its own sessions; Redis matches participants across them.
+  # More workers: copy a block with the next WORKER_ID and add it to frontend/nginx.conf's upstream.
+  backend-w1:
+    <<: *backend
     environment:
-      MONGO_URI: mongodb://mongo:27017
-      CONFIG_PATH: /config/config.yml
-      CONDITION: ${CONDITION:-}
-      CHAT_SECONDS: ${CHAT_SECONDS:-}
-      VOTE_SECONDS: ${VOTE_SECONDS:-}
-      MIN_WAIT_SECONDS: ${MIN_WAIT_SECONDS:-}
-      RESULTS_KEEP_SECONDS: ${RESULTS_KEEP_SECONDS:-}
-    volumes:
-      - ./config.yml:/config/config.yml:ro
-    depends_on:
-      mongo:
-        condition: service_healthy
+      <<: *backend-env
+      WORKER_ID: w1
+
+  backend-w2:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      WORKER_ID: w2
 
   frontend:
     build: ./frontend
     ports:
       - "${FRONTEND_PORT:-3000}:80"   # FRONTEND_PORT=3001 if 3000 is taken
     depends_on:
-      - backend
+      - backend-w1
+      - backend-w2
 
 volumes:
   mongo-data:

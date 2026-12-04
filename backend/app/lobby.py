@@ -1,38 +1,70 @@
-"""Lobby & connection manager: seat assignment, reconnects, duplicate tabs, broadcasts."""
+"""Lobby & connection manager: seat assignment, reconnects, duplicate tabs, broadcasts.
+
+Single process (no Redis): `join` matches arrivals in memory. Several workers (Redis): `arrive` takes
+seats from the shared waiting room in shared.py and may send a client to the worker that owns its seat.
+"""
 from __future__ import annotations
 
 import asyncio
 import logging
 import secrets
+import uuid
+from dataclasses import dataclass
 from typing import Optional
 
 from fastapi import WebSocket
 
 from .config import Config
-from .db import DB
+from .db import DB, hash_token
 from .protocol import CLOSE_REPLACED, build_snapshot
 from .session import AgentFactory, Phase, Seat, Session
+from .shared import SharedLobby
 
 log = logging.getLogger("lobby")
 
+REAP_EVERY = 2.0   # seconds between checks for reservations nobody claimed
+
+
+@dataclass
+class Arrival:
+    """Outcome of a `hello`: a seat on this worker, a redirect to another worker, or "session ended"."""
+
+    session: Optional[Session] = None
+    seat: Optional[Seat] = None
+    new_token: Optional[str] = None   # send as `welcome` (with a redirect too: the client keeps it)
+    redirect: Optional[str] = None    # worker id the client must reconnect to
+    ended: Optional[str] = None       # "interrupted" | "finished"
+
 
 class Manager:  # pylint: disable=too-many-instance-attributes  # registries + broadcast state, all needed
-    """Owns all sessions: routes arrivals to seats, tracks each seat's socket and pushes snapshots."""
+    """Owns this worker's sessions: routes arrivals to seats, tracks each seat's socket and pushes snapshots."""
 
-    def __init__(self, cfg: Config, db: DB, agent_factory: Optional[AgentFactory] = None):
+    def __init__(self, cfg: Config, db: DB, agent_factory: Optional[AgentFactory] = None,
+                 shared: Optional[SharedLobby] = None, worker: str = "w1"):
         self.cfg = cfg
         self.db = db
         self.agent_factory = agent_factory
+        self.shared = shared                                 # None: single process, matching in memory
+        self.worker = shared.worker if shared else worker
         self.sessions: list[Session] = []                    # creation order = oldest first
         self.by_token: dict[str, tuple[Session, Seat]] = {}
         self.sockets: dict[str, WebSocket] = {}              # seat.id -> current socket
         self._flush: dict[str, asyncio.Task] = {}
         self._dirty: set[str] = set()
         self._forget: dict[str, asyncio.Task] = {}          # session.id -> removal pending after RESULTS
+        self._reaper: Optional[asyncio.Task] = None
+        # Sessions whose seats are already queued in Redis but that do not exist here yet: the Redis
+        # reply is still in flight. A client claiming one of those seats waits for the event.
+        self._creating: dict[str, asyncio.Event] = {}
+
+    def start(self) -> None:
+        """Start background work (with Redis: the reaper that returns unclaimed seats)."""
+        if self.shared:
+            self._reaper = asyncio.create_task(self._reap())
 
     # ------------------------------------------------------------ seat routing
     def join(self, token: Optional[str]) -> tuple[Session, Seat, Optional[str]]:
-        """Returns (session, seat, new_token). new_token is None on a reconnect."""
+        """Single-process matching. Returns (session, seat, new_token); new_token is None on a reconnect."""
         if token and token in self.by_token:
             session, seat = self.by_token[token]
             return session, seat, None
@@ -41,14 +73,110 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         session = next((s for s in self.sessions
                         if s.phase == Phase.WAITING and s.free_human_seat() is not None), None)
         if session is None:
-            session = Session(self.cfg, self.db, self.notify, self.agent_factory)
-            self.sessions.append(session)
-            log.info("new session %s", session.id[:8])
+            session = self._new_session()
         seat = session.free_human_seat()
         new_token = secrets.token_urlsafe(18)
-        self.by_token[new_token] = (session, seat)
-        session.occupy(seat, new_token)
+        self._seat(session, seat, new_token)
         return session, seat, new_token
+
+    async def arrive(self, token: Optional[str]) -> Arrival:
+        """Decide where a `hello` goes. May raise if Redis is unreachable (the caller closes the socket)."""
+        if token and token in self.by_token:
+            session, seat = self.by_token[token]
+            return Arrival(session, seat)
+        if self.shared is None:
+            if reason := await self.ended_reason(token):
+                return Arrival(ended=reason)
+            session, seat, new_token = self.join(token)
+            return Arrival(session, seat, new_token)
+        if token and (known := await self._returning(token)):
+            return known
+        return await self._new_arrival()
+
+    async def _returning(self, token: str) -> Optional[Arrival]:
+        """Shared mode, a token this worker does not hold: claim its reserved seat here, redirect it to
+        the worker that has it, or report its ended session. None: treat it as a new arrival."""
+        h = hash_token(token)
+        claimed = await self.shared.claim(h)
+        if claimed and (found := await self._ready_free_seat(*claimed)):
+            self._seat(*found, token)
+            return Arrival(*found)
+        if not claimed:
+            elsewhere = await self.shared.reserved_worker(h) or await self.shared.owner_of(h)
+            if elsewhere and elsewhere != self.worker:
+                return Arrival(redirect=elsewhere)
+        if reason := await self.ended_reason(token):
+            return Arrival(ended=reason)
+        return None
+
+    async def _new_arrival(self) -> Arrival:
+        """Shared matching: the oldest free seat on any worker, else a new session on this worker."""
+        token = secrets.token_urlsafe(18)
+        h = hash_token(token)
+        # The would-be new session's id and human seats, so Redis can queue them in the same step
+        # that finds no free seat (see shared.TAKE_OR_QUEUE). The first human seat is ours.
+        new_id = uuid.uuid4().hex
+        humans = [str(i) for i, t in enumerate(self.cfg.participant_types) if t == "human"]
+        self._creating[new_id] = asyncio.Event()
+        try:
+            while (seat_ref := await self.shared.take_or_queue(new_id, humans[1:])) is not None:
+                worker, session_id, index = seat_ref
+                if worker != self.worker:
+                    await self.shared.reserve(seat_ref, h)
+                    return Arrival(new_token=token, redirect=worker)
+                if found := await self._ready_free_seat(session_id, index):
+                    await self.shared.set_owner(h, self.worker)
+                    self._seat(*found, token)
+                    return Arrival(*found, new_token=token)
+                # one of our own seats that is no longer free (session gone or started): skip it
+            # Its other seats are queued already and may be claimed any moment: create it now.
+            session = self._new_session(new_id)
+            seat = session.seats[int(humans[0])]
+            self._seat(session, seat, token)
+        finally:
+            self._creating.pop(new_id).set()    # wake claims waiting for this session (or give up)
+        await self.shared.set_owner(h, self.worker)
+        return Arrival(session, seat, token)
+
+    def _new_session(self, session_id: Optional[str] = None) -> Session:
+        """Create a waiting session owned by this worker."""
+        session = Session(self.cfg, self.db, self.notify, self.agent_factory,
+                          worker=self.worker, session_id=session_id)
+        self.sessions.append(session)
+        log.info("new session %s", session.id[:8])
+        return session
+
+    def _seat(self, session: Session, seat: Seat, token: str) -> None:
+        """Give `seat` to the participant holding `token` (may start the session)."""
+        self.by_token[token] = (session, seat)
+        session.occupy(seat, token)
+
+    async def _ready_free_seat(self, session_id: str, index: str) -> Optional[tuple[Session, Seat]]:
+        """`_free_seat`, but first wait if that session is still being created on this worker: its seats
+        are queued in Redis a moment before the session object exists (see `_new_arrival`)."""
+        if creating := self._creating.get(session_id):
+            await creating.wait()
+        return self._free_seat(session_id, index)
+
+    def _free_seat(self, session_id: str, index: str) -> Optional[tuple[Session, Seat]]:
+        """This worker's seat `index` (position in the session), if it can still be taken: its session
+        is waiting, it is a human seat and nobody holds it."""
+        session = next((s for s in self.sessions if s.id == session_id), None)
+        if session is None or session.phase != Phase.WAITING:
+            return None
+        seat = session.seats[int(index)]
+        return (session, seat) if not seat.is_ai and seat.token is None else None
+
+    async def _reap(self) -> None:
+        """Put seats back into the shared waiting room when the client never reconnected to claim them."""
+        while True:
+            await asyncio.sleep(REAP_EVERY)
+            try:
+                for session_id, index in await self.shared.expired():
+                    if self._free_seat(session_id, index):
+                        await self.shared.offer_seats(session_id, [index], front=True)
+            except Exception as e:  # pylint: disable=broad-exception-caught  # retry on the next tick
+                log.warning("reaper failed: %s", e)
 
     async def ended_reason(self, token: Optional[str]) -> Optional[str]:
         """For a token this process does not know: "interrupted"/"finished" if its session (from before a
@@ -101,6 +229,11 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
             self.by_token.pop(seat.token, None)
         session.release(seat)
         log.info("released seat in session %s after grace period", session.id[:8])
+        if self.shared and seat.token is None:
+            try:
+                await self.shared.offer_seats(session.id, [str(session.seats.index(seat))], front=True)
+            except Exception as e:  # pylint: disable=broad-exception-caught  # seat stays unreachable, logged
+                log.error("could not return seat to the shared lobby: %s", e)
 
     # ------------------------------------------------------------- broadcast
     def notify(self, session: Session) -> None:
@@ -161,3 +294,5 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
             s.stop()
         for t in self._forget.values():
             t.cancel()
+        if self._reaper:
+            self._reaper.cancel()

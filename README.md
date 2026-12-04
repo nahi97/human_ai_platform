@@ -2,7 +2,8 @@
 
 Three participants (Player A/B/C) chat in real time for 2 rounds and vote on who should be the
 **Decision Maker**. Some seats can be AI agents. Participants never learn which seats are human
-(blind condition). Stack: React + Vite + TypeScript, FastAPI, MongoDB, Docker Compose.
+(blind condition). Stack: React + Vite + TypeScript, FastAPI, MongoDB, Redis, Docker Compose.
+Two backend workers share the load; Redis matches participants across them.
 
 ## Run (one command)
 
@@ -23,7 +24,7 @@ Open **http://localhost:3000**.
 
 Conditions are presets in [config.yml](config.yml): `3h` (3 humans), `2h1ai`, `1h2ai`.
 
-- Edit `active_condition` in `config.yml`, then `docker compose restart backend`. The file is
+- Edit `active_condition` in `config.yml`, then `docker compose restart backend-w1 backend-w2`. The file is
   mounted into the container, so no rebuild is needed.
 - Or override per run: `CONDITION=1h2ai docker compose up`.
 
@@ -47,7 +48,7 @@ Inspect data: `docker compose exec mongo mongosh experiment`, then e.g. `db.sess
 
 ```bash
 cd backend && python -m venv .venv && .venv/Scripts/pip install -r requirements-dev.txt   # (bin/ on macOS/Linux)
-.venv/Scripts/python -m pytest -q                        # 72 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart
+.venv/Scripts/python -m pytest -q                        # 89 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart, shared lobby (fakeredis)
 .venv/Scripts/python -m pylint app tests ../scripts/simulate.py ../scripts/load_test.py   # lint (config: pyproject.toml)
 # end-to-end against the running stack (start it with short durations first):
 CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up -d
@@ -66,10 +67,20 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
   Clients get a full **snapshot** after every change (phase, round, deadline, transcript, own vote,
   tallies, result), so reconnecting just means receiving the current snapshot. Deadlines are epoch
   timestamps sent with `server_now`, and the client corrects for clock skew.
+- **Several workers** ([backend/app/shared.py](backend/app/shared.py)). Each session lives entirely
+  on one backend worker (timers, chat, votes, AI agents). Redis only holds the shared waiting room:
+  free seats, oldest first, plus which worker owns each participant. A new participant connects to
+  `/ws` (nginx picks any worker). If the free seat is on another worker, the server sends
+  `redirect{worker}` and the browser reconnects to `/ws/<worker>`, which nginx routes to that worker.
+  "Take the oldest seat, or else queue my new session's seats" is one Lua script, so two workers
+  can never both create a session for the same group. More workers: add a `backend-wN` service in
+  `docker-compose.yml` and a line in `frontend/nginx.conf`'s upstream. Without `REDIS_URL`, a
+  backend runs alone and matches in memory.
 - **WebSocket protocol** ([backend/app/protocol.py](backend/app/protocol.py)): client sends
   `hello{token}`, `chat{text}`, `vote{target}`. Server sends `welcome{token}`, `snapshot`, `error`.
   Close code `4001` means "opened in another tab". Close code `4002` (after `session_ended{reason}`)
-  means the token's session, from before a server restart, cannot be rejoined.
+  means the token's session, from before a server restart, cannot be rejoined. Close code `4003`
+  (after `redirect{worker}`) means "reconnect to that worker now".
 - **Blind condition.** Snapshots are built from a field whitelist and contain labels only. There is
   no participant type, persona, seat count, typing indicator or presence indicator. A test serializes
   every snapshot in every phase of every condition and fails on any type information.
@@ -91,8 +102,8 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
 - **Persistence.** Writes to MongoDB (`sessions`, `participants`, `messages`, `votes`, with
   timestamps; results are embedded in the session) go through one ordered async queue. A failed
   write is logged and never stops a session.
-- **Restarts.** Live state is in memory, so a restart ends running sessions. On startup the backend
-  marks every unfinished session `status: "interrupted"` (`interrupted_in` keeps whether it was
+- **Restarts.** Live state is in memory, so a restart ends running sessions. On startup a worker
+  marks every unfinished session **of its own** (`worker` field) `status: "interrupted"` (`interrupted_in` keeps whether it was
   `waiting` or `running`). Participant docs store a SHA-256 hash of the token, so a participant who
   comes back after the restart sees "session interrupted" or "session finished" instead of being
   put into a new session. Someone who was only waiting gets a new seat.
@@ -104,9 +115,10 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
 
 Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md).
 
-- **In-memory state, single uvicorn worker.** This is simple and correct for one machine.
-  **Running multiple workers or replicas would need shared state** (e.g. Redis for sessions and
-  pub/sub for broadcasts) and a single owner for each session's timers.
+- **Sessions live in one worker's memory; Redis only for matching.** Sessions never interact, so
+  sharding them over workers needs no shared session state, no pub/sub and no locks on timers.
+  Redis holds only what workers must agree on (the waiting room and who owns which participant).
+  *A worker that dies takes its running sessions with it (see Known limitations).*
 - **Full snapshots instead of diffs.** Reconnects are trivial and there's no client-side state
   merging. Each update costs O(transcript), which is fine for 3 people and 2 minutes of chat.
 - **No auth, admin UI or export endpoints.** Researchers query MongoDB directly.
@@ -117,10 +129,13 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 
 - The LLM path is tested against the real `anthropic` SDK with a mocked HTTP transport, but in
   development it was **not** run against the live API (no key available). Latency numbers are not
-  measured yet: run with a key and `docker compose logs backend | grep "llm call"`.
+  measured yet: run with a key and `docker compose logs backend-w1 backend-w2 | grep "llm call"`.
 - A restart ends running sessions: they are marked `interrupted`, not resumed.
-- One process uses one CPU core, which saturates at roughly 700–1,500 parallel sessions
-  ([docs/load-test.md](docs/load-test.md)). The startup sweep assumes a single backend process.
+- Each worker uses one CPU core. Two workers saturate at about 1,500 parallel sessions, about twice
+  one process ([docs/load-test.md](docs/load-test.md)).
+- A worker that crashes and does not come back is not detected: its sessions stay `running` in the
+  DB and its participants' reconnects fail until it returns. A worker that restarts marks its own
+  sessions `interrupted`.
 - A human who leaves mid-session is not replaced. Their seat goes silent and abstains.
 - Concealment depends on how human-like the AI's messages and timing are. That is not validated
   with real participants.
@@ -129,7 +144,7 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 
 - Measure LLM latency and tune pacing and the time cap from real data, then pilot with real
   participants to check whether people can spot the AI.
-- Shard sessions over several processes, with Redis for the shared lobby and timer ownership.
+- Detect dead workers (heartbeat keys with a TTL in Redis) and mark their sessions interrupted.
   Resume (instead of only marking) sessions after a restart.
 - A data export script (CSV per collection) and a minimal researcher dashboard.
 - Frontend tests (Playwright) in CI, plus a CI workflow running pytest and simulate.py for all conditions.
@@ -139,7 +154,8 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 ```
 config.yml                 experiment configuration (mounted into the backend)
 backend/app/               config.py, session.py (state machine), lobby.py (seats, sockets),
-                           protocol.py (snapshots), voting.py, db.py, ai/ (agent, llm, scripted, dedupe)
+                           shared.py (Redis waiting room), protocol.py (snapshots), voting.py, db.py,
+                           ai/ (agent, llm, scripted, dedupe)
 backend/tests/             pytest suite
 frontend/src/              App.tsx (screens), ws.ts (connection, token, countdown)
 scripts/simulate.py        headless end-to-end check over WebSocket

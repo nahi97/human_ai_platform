@@ -26,14 +26,18 @@ export type ConnState = "connecting" | "open" | "reconnecting" | "replaced" | "e
 export type EndReason = "interrupted" | "finished";
 
 const TOKEN_KEY = "participant_token"; // sessionStorage: one seat per tab
+const WORKER_KEY = "participant_worker"; // backend worker that holds this tab's seat
 const CLOSE_REPLACED = 4001;
 const CLOSE_SESSION_ENDED = 4002; // session from before a server restart: cannot be rejoined
+const CLOSE_REDIRECT = 4003; // seat is on another backend worker: reconnect there at once
+const MAX_REDIRECTS = 3; // in a row, without a snapshot in between; then fall back to the normal backoff
 
-function readToken(): string | null {
-  try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
+// sessionStorage can throw (private mode, blocked storage): the seat then lasts for this page only.
+function readKey(key: string): string | null {
+  try { return sessionStorage.getItem(key); } catch { return null; }
 }
-function writeToken(t: string) {
-  try { sessionStorage.setItem(TOKEN_KEY, t); } catch { /* private mode: seat lasts for this page only */ }
+function writeKey(key: string, value: string) {
+  try { sessionStorage.setItem(key, value); } catch { /* see above */ }
 }
 
 export function useSession() {
@@ -47,21 +51,25 @@ export function useSession() {
   useEffect(() => {
     let stopped = false;
     let attempt = 0;
+    let redirects = 0;
     let retryTimer: number | undefined;
 
     const connect = () => {
       const proto = location.protocol === "https:" ? "wss" : "ws";
-      const ws = new WebSocket(`${proto}://${location.host}/ws`);
+      const worker = readKey(WORKER_KEY);
+      const ws = new WebSocket(`${proto}://${location.host}/ws${worker ? `/${worker}` : ""}`);
       wsRef.current = ws;
       ws.onopen = () => {
         attempt = 0;
         setConn("open");
-        ws.send(JSON.stringify({ type: "hello", token: readToken() }));
+        ws.send(JSON.stringify({ type: "hello", token: readKey(TOKEN_KEY) }));
       };
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
-        if (msg.type === "welcome") writeToken(msg.token);
+        if (msg.type === "welcome") writeKey(TOKEN_KEY, msg.token);
+        else if (msg.type === "redirect") writeKey(WORKER_KEY, msg.worker);
         else if (msg.type === "snapshot") {
+          redirects = 0;
           setSkewMs(msg.server_now * 1000 - Date.now());
           setSnap(msg);
           setError(null);
@@ -73,6 +81,7 @@ export function useSession() {
         if (ev.code === CLOSE_REPLACED) { setConn("replaced"); return; } // never reconnect
         // Keep the token: a refresh shows this message again instead of joining a new session.
         if (ev.code === CLOSE_SESSION_ENDED) { setConn("ended"); return; }
+        if (ev.code === CLOSE_REDIRECT && redirects < MAX_REDIRECTS) { redirects += 1; connect(); return; }
         setConn("reconnecting");
         attempt += 1;
         retryTimer = window.setTimeout(connect, Math.min(500 * 2 ** attempt, 5000));

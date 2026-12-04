@@ -3,10 +3,12 @@ nothing about participant *type* (human/AI), personas or seat counts is included
 
 Client -> server:  {"type":"hello","token":str|null} | {"type":"chat","text":str} | {"type":"vote","target":"A"|"B"|"C"}
 Server -> client:  {"type":"welcome","token":str} | {"type":"snapshot",...} | {"type":"error","code":str,"message":str}
-                   | {"type":"session_ended","reason":"interrupted"|"finished"}
+                   | {"type":"session_ended","reason":"interrupted"|"finished"} | {"type":"redirect","worker":str}
 Close code 4001: this seat was opened in another tab (the old tab must not reconnect).
 Close code 4002: the token belongs to a session from before a server restart that cannot be rejoined
                  (it was interrupted mid-run, or it had finished); the client must not reconnect.
+Close code 4003: after `redirect`: this participant's seat is on another backend worker; the client
+                 reconnects at once to /ws/{worker} with its token.
 """
 from __future__ import annotations
 
@@ -18,11 +20,17 @@ from .voting import LABELS
 
 CLOSE_REPLACED = 4001
 CLOSE_SESSION_ENDED = 4002
+CLOSE_REDIRECT = 4003
 
 
 def session_ended(reason: str) -> dict:
     """Told to a participant whose session (from before a server restart) cannot be rejoined."""
     return {"type": "session_ended", "reason": reason}
+
+
+def redirect(worker: str) -> dict:
+    """Tells a client which backend worker holds its seat (worker ids carry no participant information)."""
+    return {"type": "redirect", "worker": worker}
 
 
 def waiting_snapshot() -> dict:

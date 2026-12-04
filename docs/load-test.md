@@ -87,3 +87,25 @@ Memory now levels off instead of growing with every run. It does not drop back t
 Python keeps freed memory for reuse instead of returning it to the operating system, so the
 number shows the busiest moment, not what is currently used. All 1,500 participants finished in every run.
 Run 2's latency spike did not repeat in run 3; its cause is unknown.
+
+## Two workers (branch `redis_scaling`, 2026-12-04)
+
+Two backend workers with Redis matching participants across them. Same settings as above
+(condition `3h`, chat 20 s, vote 5 s). The load comes from **four** generator containers on the Docker
+network, because two generators were themselves at ~99 % CPU and distorted the numbers.
+
+| Sessions | Participants | Finished | echo p50 / p95 / p99 (ms) | Backend CPU (average while busy) |
+|---:|---:|---:|---|---|
+| 700, one process (earlier) | 2,100 | 2,100 | fanout 4.7 / 62 / 128 | 91 % |
+| 700, two workers | 2,100 | 2,100 | 2.2 / 7.4 / 25 | 63 % + 68 % |
+| 1,500, one process (earlier) | 4,500 | 3,618 | fanout 392 / 1,619 / 1,924 | 100 % |
+| 1,500, two workers | 4,500 | **4,500** | 14 / 310 / 610 | 90 % + 91 % |
+
+About half of new participants were redirected once (their seat was on the other worker); the extra
+hop is included in the join time. After the 1,500-session run, Redis held 0 free seats, so no seat was
+lost. Two workers saturate at about 1,500 sessions, about twice one process. Each further worker
+should add roughly the same again until nginx, Redis or MongoDB become the limit; that is not measured.
+
+Echo (sender sees their own line) is reported here instead of fanout: with several generators, most
+groups mix participants from different generators, and a generator can only time lines its own
+participants sent.

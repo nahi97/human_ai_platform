@@ -7,13 +7,13 @@ from conftest import FakeWS, make_cfg
 
 from app.db import NullDB
 from app.lobby import Manager
-from app.protocol import build_snapshot, session_ended
+from app.protocol import build_snapshot, redirect, session_ended
 from app.session import Phase
 
 ALLOWED_KEYS = {"type", "server_now", "phase", "round", "total_rounds", "deadline", "you", "players",
                 "messages", "chat_open", "my_vote", "tallies", "result",
                 "id", "from", "text", "ts", "counts", "A", "B", "C",
-                "decision_maker", "rule", "tied", "token", "code", "message", "reason"}
+                "decision_maker", "rule", "tied", "token", "code", "message", "reason", "worker"}
 FORBIDDEN_VALUES = {"human", "ai", "AI", "Human", "bot", "agent", "persona"}
 
 
@@ -38,7 +38,7 @@ def assert_clean(payload, personas):
             assert value not in FORBIDDEN_VALUES, f"{path} = {value!r}"
     for p in personas:
         assert p not in raw
-    assert payload["type"] in {"snapshot", "welcome", "error", "session_ended"}
+    assert payload["type"] in {"snapshot", "welcome", "error", "session_ended", "redirect"}
 
 
 @pytest.mark.parametrize("condition", ["3h", "2h1ai", "1h2ai"])
@@ -93,3 +93,8 @@ async def test_waiting_snapshot_reveals_no_head_count():
 def test_session_ended_message_is_clean(reason):
     """The 'cannot rejoin' message carries only its reason."""
     assert_clean(session_ended(reason), personas=[])
+
+
+def test_redirect_message_is_clean():
+    """A redirect names only the worker."""
+    assert_clean(redirect("w2"), personas=[])

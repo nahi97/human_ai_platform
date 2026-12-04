@@ -6,7 +6,7 @@ The spec says "no more than 2 hours" (§1) and "4-hour limit" (§4). I worked to
 
 | Check | How | Result |
 |---|---|---|
-| Unit/integration tests | `pytest` (72): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition, rejoin after restart (token hash, lookup mapping, slow/failing DB) | pass |
+| Unit/integration tests | `pytest` (89): config valid/invalid + env overrides, state machine sequence, early vote end, tallies & tie-breaks, grace period, min wait (incl. redraw when a session empties), duplicate tab, DB failure, AI agent with failing LLMs, LLM layer on mocked HTTP, no-type-leak in every phase × condition, rejoin after restart (token hash, lookup mapping, slow/failing DB), shared lobby across workers on fakeredis (matching, redirects, hand-over, races) | pass |
 | Leak test sensitivity | injected `seat.type` into the snapshot twice | test fails as it should |
 | End-to-end, all 3 conditions | `scripts/simulate.py` against the Docker stack with `CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0` | all reach RESULTS, clients agree on the Decision Maker |
 | Raw WebSocket payload | printed a DISCUSSION snapshot in 1h2ai | labels, text and timestamps only |
@@ -14,7 +14,9 @@ The spec says "no more than 2 hours" (§1) and "4-hour limit" (§4). I worked to
 | Minimum wait | lone human in 1h2ai with the default config | matched after 6.6 / 11.0 / 13.1 s |
 | Persistence | mongosh after runs | phases, participants + events, messages, votes (+ AI meta), results present |
 | Restart mid-session | `docker compose restart backend` with one finished, one mid-discussion and one waiting group, then rejoin with the old tokens | finished → `session_ended finished` + 4002, mid-discussion → `interrupted` + 4002, waiting → new seat; startup sweep marked the 2 unfinished sessions |
-| Load | `scripts/load_test.py`, up to 1,500 parallel sessions ([load-test.md](load-test.md)) | 700 sessions (2,100 clients) all finish, fanout p99 128 ms; one CPU core saturates beyond that |
+| Load | `scripts/load_test.py`, up to 1,500 parallel sessions ([load-test.md](load-test.md)) | one process: 700 sessions all finish (p99 128 ms), 1,500 collapse. Two workers: 1,500 sessions (4,500 clients) all finish, 0 seats left in Redis |
+| Redirect in a real browser | headless Chromium (Playwright, dev-only, not in repo): 3 tabs open at once against the two-worker stack, chat from each, refresh the redirected tab mid-discussion, vote 2 rounds | one tab went `/ws` -> `redirect` -> `/ws/w2`; one session with labels A/B/C; all 9 chat deliveries; refresh went straight to `/ws/w2` with the same label; same Decision Maker in all tabs; no console errors |
+| Two workers, one restarted | 20 sessions, `docker compose restart backend-w1` mid-discussion | w1's 9 sessions `interrupted`, w2's 11 sessions `finished` |
 | LLM against the real API | — | **not run** (no key in the dev environment) |
 
 ## Decisions
@@ -22,7 +24,7 @@ The spec says "no more than 2 hours" (§1) and "4-hour limit" (§4). I worked to
 Format: **Decision** — reason. *Trade-off.*
 
 ### Architecture
-- **Single uvicorn worker, live state in memory** — simplest server-authoritative design; timers are plain asyncio tasks. *Multiple workers/replicas would need shared state (e.g. Redis) and a single timer owner.*
+- **Single uvicorn worker per process, live state in memory** — simplest server-authoritative design; timers are plain asyncio tasks. *To scale, run more processes (see "Several workers").*
 - **`python -m app` entry point validates config before uvicorn starts** — a bad config prints one clear `CONFIG ERROR` line and exits 1 instead of a lifespan traceback. *One extra tiny module.*
 - **MongoDB not published to the host** — avoids clashing with a reviewer's local MongoDB; inspect with `docker compose exec mongo mongosh experiment`. *No direct host access (add a port mapping if needed).*
 - **Frontend host port configurable (`FRONTEND_PORT`, default 3000)** — my machine already had another container on 3000. *Docs must mention it.*
@@ -34,7 +36,15 @@ Format: **Decision** — reason. *Trade-off.*
 - **Store a SHA-256 hash of the token, not the token** — enough to recognise a returning participant after a restart; a DB dump cannot be used to take over a seat. *One extra update per seat, plus a sparse index on `participants.token_hash`.*
 - **The rejoin lookup only runs for tokens the process does not know, with a 2 s cap** — known tokens (every normal reconnect) never touch the DB, and a slow DB degrades to "new arrival" instead of hanging the join. *If the DB is down after a restart, a returning participant gets a new seat.*
 - **Drop finished sessions from memory `results_keep` (600 s) after RESULTS** — the load test showed memory growing with every session ever run. Ten minutes keeps a refresh on the results page working; after that the DB lookup from the restart work answers "session finished". *Without a DB, a returning participant gets a new seat instead.*
-- **The startup sweep assumes one backend process** — a second process starting would mark the first one's live sessions. *Must change (per-process ownership or leases) before running several backends.*
+- **The startup sweep only marks the restarting worker's own sessions** (`worker` field; old docs without it count as anyone's) — a worker starting never touches another worker's live sessions. *A worker that dies for good is not detected yet (Milestone 2).*
+
+### Several workers (branch `redis_scaling`)
+- **Shard by session ("option A"), Redis only for matching** — sessions never interact, so each stays entirely in one worker's memory and the state machine is unchanged. Redis holds the waiting room (free seats, oldest first), seat reservations for clients being redirected, and token hash -> owning worker. *The alternative, all session state in Redis with any worker serving any socket, would mean rewriting the state machine for concurrent writers and a Redis round trip per chat message.*
+- **Redirect instead of proxying** — a client that lands on the wrong worker gets `redirect{worker}` and reconnects to `/ws/<worker>`; nginx routes by path. *One extra connection on join (~half of new arrivals in the load test); the browser remembers its worker in sessionStorage.*
+- **Not `uvicorn --workers N`** — those processes share one port and the OS hands connections out at random, so a participant cannot be routed to the worker that owns their session. Separate containers with their own WORKER_ID can be addressed.
+- **"Take a seat or queue my new session" is one Lua script** — done as two Redis calls, two workers that both see an empty lobby both create a session and split a group. *Seats are now named by position (0/1/2) so they can be queued before the session object exists.*
+- **Seat hand-over with a 30 s reservation, reaped by the owning worker** — the worker that pops another worker's seat cannot occupy it; it reserves it for a fresh token. `ZREM` on the pending set decides races between a late claim and the reaper. *A client that never follows its redirect blocks that seat for up to 30 s.*
+- **Tests use fakeredis with Lua (lupa), and every command yields first** — plain fakeredis never yields, so concurrent workers never interleaved and the race test passed even against the broken two-step code. With a yield before each command it fails on the old code (6 one-person sessions instead of 2 groups) and passes on the fix.
 
 ### Session logic
 - **Linear asyncio "driver" per session** (`STARTING → [DISCUSSION → VOTING → ROUND_RESULT]×R → RESULTS`) instead of an event table — the round loop reads like the spec and the deadline is the single timer. *Less flexible for non-linear designs.*
@@ -90,3 +100,8 @@ Format: **Decision** — reason. *Trade-off.*
 - **The load test's own report was misleading at first**: a client that timed out while *connecting* was reported as "no RESULTS within 300 s". Fix: each client tracks its stage, and failures name it.
 - **Memory is never released**: the idle backend stayed at ~490 MB after the load tests, because finished sessions are kept in `Manager.sessions` / `by_token` forever. Fix: `Manager.forget()` after `results_keep`; three 500-session runs then levelled off at 265 MB with 0 sessions left in memory ([load-test.md](load-test.md)).
 - **Flaky leak test** (showed up while testing the memory fix, ~1 run in 5): the test config's persona texts were `p1`/`s1`/`s2`, and the leak test searches every payload for them, including the random `welcome` token, which sometimes contains `s2` by chance. Fix: persona texts with spaces, which a URL-safe token never contains; 15/15 runs pass.
+- **Two workers split groups (first Docker run of the Redis version)**: 3 humans arriving together ended up in two sessions, so `simulate.py` timed out or "disagreed on the Decision Maker". Cause: "pop a seat" and "queue my new session's seats" were two Redis calls; two workers both found the lobby empty. Fix: one Lua script.
+- **Race test that could not fail**: the first version of the test passed even against the broken code, because fakeredis answers without yielding. Fix: yield before each command; verified it fails on the old logic.
+- **Participants stuck in the waiting room under load (two-worker load test, 3 of 2,100, then 12 of 4,500)**: a worker queues its new session's seats in Redis a moment before the session object exists (the Redis reply is still in flight). A client claiming one of those seats in that gap, via a redirect or on the same worker, found no session, discarded the seat, and the session waited forever. Fix: a worker records sessions it is creating; seat checks wait for them. Two tests reproduce both orders of events and failed before the fix. After it: 4,500 of 4,500 finished, 0 seats left in Redis.
+- **Load generator saturated**: with two generators, each was at ~99 % CPU, so latency numbers measured the generator. Fix: four generator containers (each < 70 %).
+- **`curl localhost:3000` hung on Windows** after the switch; `127.0.0.1` answered at once. Windows resolves `localhost` to IPv6 first and the request to `[::1]` never completed. Not an app problem; use `127.0.0.1` in commands.

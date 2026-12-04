@@ -80,15 +80,18 @@ class Session:  # pylint: disable=too-many-instance-attributes  # the state mach
     `notify(session)` is called after every change so the lobby can push snapshots.
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments  # collaborators + keyword-only options
         self,
         cfg: Config,
         db: DB,
         notify: Callable[["Session"], None],
         agent_factory: Optional[AgentFactory] = None,
+        *,
         rng: Optional[random.Random] = None,
+        worker: Optional[str] = None,
+        session_id: Optional[str] = None,
     ):
-        self.id = uuid.uuid4().hex
+        self.id = session_id or uuid.uuid4().hex
         self.cfg = cfg
         self.db = db
         self.notify = notify
@@ -125,6 +128,7 @@ class Session:  # pylint: disable=too-many-instance-attributes  # the state mach
 
         self.db.insert("sessions", {
             "_id": self.id,
+            "worker": worker,   # the backend process that runs it (see DB.mark_interrupted)
             "condition": cfg.active_condition,
             "participant_types": cfg.participant_types,
             "config": cfg.model_dump(mode="json"),
