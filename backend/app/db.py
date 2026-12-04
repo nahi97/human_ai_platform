@@ -26,6 +26,17 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _ended_reason(doc: Optional[dict], owner_dead: bool) -> Optional[str]:
+    """Map a session doc's status fields to "finished", "interrupted" or None (see ended_session_status)."""
+    status = doc.get("status") if doc else None
+    if status == "finished":
+        return "finished"
+    was_running = status == "interrupted" and doc.get("interrupted_in") == "running"
+    if was_running or (owner_dead and status == "running"):
+        return "interrupted"
+    return None
+
+
 class DB:
     """Fire-and-forget MongoDB writer. Call `connect()` once at startup; before that, writes are dropped."""
 
@@ -66,36 +77,47 @@ class DB:
         except Exception:  # pylint: disable=broad-exception-caught  # any failure just means "unhealthy"
             return False
 
-    async def mark_interrupted(self, worker: str) -> int:
-        """Startup sweep: flag sessions this worker's previous run left unfinished; returns how many.
+    async def mark_interrupted(self, worker: str, detected_by: Optional[str] = None,
+                               before: Optional[datetime] = None) -> int:
+        """Flag the unfinished sessions of a worker process that is gone; returns how many.
 
-        Their timers and live state died with that process, so they can never finish. `status` becomes
-        "interrupted" and `interrupted_in` keeps the old status ("waiting" or "running"). Only sessions of
-        `worker` (or with no worker recorded, from before workers existed) are touched, so a worker
-        starting up never flags another worker's live sessions. Also creates the `token_hash` index used
-        by `ended_session_status`. Returns 0 if MongoDB is unreachable.
+        Called by a worker at startup for its own previous run, and by a surviving worker for a worker
+        whose heartbeat expired. Those sessions' timers and live state died with that process, so they
+        can never finish. `status` becomes "interrupted" and `interrupted_in` keeps the old status
+        ("waiting" or "running"); `interrupted_detected_by` records which worker noticed. Only sessions of
+        `worker` (or with no worker recorded, from before workers existed) are touched, so one worker
+        never flags another worker's live sessions. `before`: only sessions created before then, so a
+        dead worker that restarts at that moment keeps its new sessions. Also creates the `token_hash`
+        index used by `ended_session_status`. Returns 0 if MongoDB is unreachable.
         """
         if self.db is None:
             return 0
+        query: dict[str, Any] = {"status": {"$in": ["waiting", "running"]},
+                                 "$or": [{"worker": worker}, {"worker": None}]}   # None also matches a missing field
+        if before is not None:
+            query["created_at"] = {"$lt": before}
         try:
             await self.db["participants"].create_index("token_hash", sparse=True)
             res = await self.db["sessions"].update_many(
-                {"status": {"$in": ["waiting", "running"]},
-                 "$or": [{"worker": worker}, {"worker": None}]},   # None also matches a missing field
+                query,
                 [{"$set": {"interrupted_in": "$status", "status": "interrupted",
-                           "interrupted_detected_at": datetime.now(timezone.utc)}}],
+                           "interrupted_detected_at": datetime.now(timezone.utc),
+                           "interrupted_detected_by": detected_by or worker}}],
             )
             return res.modified_count
-        except Exception as e:  # pylint: disable=broad-exception-caught  # the app must start without a DB
-            log.error("startup sweep for unfinished sessions failed: %s", e)
+        except Exception as e:  # pylint: disable=broad-exception-caught  # the app must keep running without a DB
+            log.error("marking unfinished sessions of %s as interrupted failed: %s", worker, e)
             return 0
 
-    async def ended_session_status(self, token: str) -> Optional[str]:
+    async def ended_session_status(self, token: str, owner_dead: bool = False) -> Optional[str]:
         """Why the session behind `token` (one this process does not know) can no longer be joined.
 
         "interrupted" if it was running when the previous server process stopped, "finished" if it
         completed, else None: unknown token, a session that was only waiting, or the DB is unreachable
         or slower than LOOKUP_TIMEOUT. None means "treat as a new arrival".
+
+        `owner_dead`: the worker that ran it is known to be dead, but the survivor may not have marked
+        its sessions yet (a few seconds' gap). A session still "running" then counts as interrupted too.
         """
         if self.db is None:
             return None
@@ -104,13 +126,7 @@ class DB:
         except Exception as e:  # pylint: disable=broad-exception-caught  # lookup failure: fall back to a new seat
             log.warning("token lookup failed: %s", e)
             return None
-        if doc is None:
-            return None
-        if doc.get("status") == "finished":
-            return "finished"
-        if doc.get("status") == "interrupted" and doc.get("interrupted_in") == "running":
-            return "interrupted"
-        return None
+        return _ended_reason(doc, owner_dead)
 
     async def _session_of_token(self, token: str) -> Optional[dict]:
         """The session doc's status fields for the participant holding `token`, or None."""

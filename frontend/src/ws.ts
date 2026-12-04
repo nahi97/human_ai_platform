@@ -39,6 +39,9 @@ function readKey(key: string): string | null {
 function writeKey(key: string, value: string) {
   try { sessionStorage.setItem(key, value); } catch { /* see above */ }
 }
+function removeKey(key: string) {
+  try { sessionStorage.removeItem(key); } catch { /* see above */ }
+}
 
 export function useSession() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -59,7 +62,9 @@ export function useSession() {
       const worker = readKey(WORKER_KEY);
       const ws = new WebSocket(`${proto}://${location.host}/ws${worker ? `/${worker}` : ""}`);
       wsRef.current = ws;
+      let opened = false;
       ws.onopen = () => {
+        opened = true;
         attempt = 0;
         setConn("open");
         ws.send(JSON.stringify({ type: "hello", token: readKey(TOKEN_KEY) }));
@@ -82,6 +87,10 @@ export function useSession() {
         // Keep the token: a refresh shows this message again instead of joining a new session.
         if (ev.code === CLOSE_SESSION_ENDED) { setConn("ended"); return; }
         if (ev.code === CLOSE_REDIRECT && redirects < MAX_REDIRECTS) { redirects += 1; connect(); return; }
+        // Could not even reach the stored worker: it may be gone for good. Forget it and ask any worker
+        // via /ws, which redirects back if it is alive (one extra hop) or says "session interrupted"
+        // once it has been declared dead.
+        if (!opened && worker) removeKey(WORKER_KEY);
         setConn("reconnecting");
         attempt += 1;
         retryTimer = window.setTimeout(connect, Math.min(500 * 2 ** attempt, 5000));

@@ -11,6 +11,9 @@ what all workers must agree on:
   lobby:resv:{token_hash}  which pending seat a token was given: "worker|session_id|seat_index".
   token:{token_hash}       which worker owns this participant's session (for reconnects that land
                            on the wrong worker).
+  workers                  set of the workers that are taking part.
+  worker:{worker}:alive    heartbeat: rewritten every few seconds with an expiry (the worker timeout).
+                           If it is gone, that worker is treated as dead.
 
 Taking a seat and creating a session must be ONE step: "take the oldest free seat, or, if there is
 none, queue the seats of the session I am about to create". Done as two steps, two workers that both
@@ -21,6 +24,12 @@ Seat hand-over: an arrival at worker W may pop a seat that belongs to worker X. 
 for a fresh token and tells the client to reconnect to X; X claims the reservation. If the client
 never arrives, X's reaper puts the seat back. ZREM on the pending set decides who wins a race:
 only the caller that actually removed the member owns the seat.
+
+Dead workers: every worker checks the others' heartbeats. For one whose heartbeat expired, CLEAR_IF_DEAD
+removes it from `workers` and drops its seats in one step. Only the caller whose script removed it gets
+1 and then marks that worker's sessions interrupted in MongoDB, so no separate lock is needed. A worker
+cannot tell "dead" from "stalled longer than the timeout": a stalled worker that comes back finds itself
+missing from `workers` on its next heartbeat and offers its waiting seats again (see lobby.Manager).
 """
 from __future__ import annotations
 
@@ -41,10 +50,29 @@ if #ARGV > 0 then redis.call('RPUSH', KEYS[1], unpack(ARGV)) end
 return false
 """
 
+WORKERS = "workers"
+
+# KEYS = workers, lobby:open, the worker's alive key, its pending set; ARGV = worker id, its seat prefix.
+# Returns 1 if this call declared the worker dead and removed its seats, else 0 (alive, or done already).
+CLEAR_IF_DEAD = """
+if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
+if redis.call('SREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+for _, entry in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+  if string.sub(entry, 1, #ARGV[2]) == ARGV[2] then redis.call('LREM', KEYS[2], 0, entry) end
+end
+redis.call('DEL', KEYS[4])
+return 1
+"""
+
 
 def _pending(worker: str) -> str:
     """Key of a worker's pending-seat set."""
     return f"lobby:pending:{worker}"
+
+
+def _alive(worker: str) -> str:
+    """Key of a worker's heartbeat."""
+    return f"worker:{worker}:alive"
 
 
 def _entry(worker: str, session_id: str, index: str) -> str:
@@ -65,6 +93,7 @@ class SharedLobby:
         self.r = redis
         self.worker = worker
         self._take_or_queue = redis.register_script(TAKE_OR_QUEUE)
+        self._clear_if_dead = redis.register_script(CLEAR_IF_DEAD)
 
     async def reset_worker(self) -> None:
         """Startup: drop this worker's seats left over from its previous run (those sessions are gone)."""
@@ -140,3 +169,30 @@ class SharedLobby:
     async def owner_of(self, token_hash: str) -> Optional[str]:
         """The worker that owns this participant's session, or None if unknown."""
         return await self.r.get(f"token:{token_hash}")
+
+    # -------------------------------------------------------------- liveness
+    async def heartbeat(self, timeout: float) -> bool:
+        """Say "this worker is alive" for the next `timeout` seconds and make sure it is listed in `workers`.
+
+        Returns True if it was NOT listed: another worker declared it dead and removed its seats (it
+        stalled longer than the timeout), or Redis lost its data. On the very first beat this is normal.
+        Order matters: once the alive key is written, CLEAR_IF_DEAD can no longer remove this worker.
+        """
+        await self.r.set(_alive(self.worker), "1", px=int(timeout * 1000))
+        return await self.r.sadd(WORKERS, self.worker) == 1
+
+    async def is_alive(self, worker: str) -> bool:
+        """True while `worker`'s heartbeat has not expired."""
+        return await self.r.exists(_alive(worker)) == 1
+
+    async def clear_dead_workers(self) -> list[str]:
+        """Find listed workers whose heartbeat expired and remove their seats. Returns the workers THIS
+        call declared dead; the caller must mark their sessions interrupted (nobody else will)."""
+        cleared = []
+        for worker in await self.r.smembers(WORKERS):
+            if worker == self.worker or await self.is_alive(worker):
+                continue
+            keys = [WORKERS, OPEN, _alive(worker), _pending(worker)]
+            if await self._clear_if_dead(keys=keys, args=[worker, f"{worker}|"]) == 1:
+                cleared.append(worker)
+        return cleared

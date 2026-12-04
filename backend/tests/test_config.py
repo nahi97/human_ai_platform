@@ -31,6 +31,12 @@ def test_env_overrides(cond, humans):
     assert cfg.durations.min_wait == (0, 0)
 
 
+def test_worker_timeout_env_override():
+    """WORKER_TIMEOUT_SECONDS sets after how long a silent worker counts as dead (default 15)."""
+    assert load_config(REPO_CONFIG, env={}).durations.worker_timeout == 15
+    assert load_config(REPO_CONFIG, env={"WORKER_TIMEOUT_SECONDS": "30"}).durations.worker_timeout == 30
+
+
 def test_results_keep_env_override():
     """RESULTS_KEEP_SECONDS overrides how long a finished session stays in memory (default 600)."""
     assert load_config(REPO_CONFIG, env={}).durations.results_keep == 600

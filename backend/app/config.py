@@ -36,6 +36,9 @@ class Durations(Strict):
     min_wait: tuple[float, float] = (6, 15)
     # A finished session stays in memory this long (a refresh still shows the results), then is dropped.
     results_keep: float = Field(600, ge=0)
+    # Several workers: a worker whose heartbeat is older than this is declared dead and its sessions are
+    # marked interrupted. Too short wrongly kills a worker that merely stalls (see shared.py).
+    worker_timeout: float = Field(15, gt=0)
 
     _v_min_wait = field_validator("min_wait")(_check_range)
 
@@ -135,6 +138,7 @@ ENV_OVERRIDES = {
     "VOTE_SECONDS": ("durations", "vote"),
     "MIN_WAIT_SECONDS": ("durations", "min_wait"),
     "RESULTS_KEEP_SECONDS": ("durations", "results_keep"),
+    "WORKER_TIMEOUT_SECONDS": ("durations", "worker_timeout"),
 }
 
 

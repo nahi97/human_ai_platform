@@ -1,5 +1,6 @@
 """After a server restart: returning participants of interrupted or finished sessions are not re-seated."""
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 from conftest import make_cfg
@@ -29,7 +30,7 @@ class StubLookupDB(NullDB):
         self.answer = answer
         self.calls = 0
 
-    async def ended_session_status(self, token):
+    async def ended_session_status(self, token, owner_dead=False):
         """Pretend to look the token up."""
         self.calls += 1
         return self.answer
@@ -103,11 +104,52 @@ async def test_ended_session_status_mapping(doc, expected):
     assert await FakeSessionDocDB(doc).ended_session_status("t") == expected
 
 
+@pytest.mark.parametrize("doc, expected", [
+    ({"status": "running"}, "interrupted"),   # dead worker, survivor has not marked it yet
+    ({"status": "waiting"}, None),            # only waited: join a new session
+    ({"status": "finished"}, "finished"),
+])
+async def test_dead_owner_running_session_counts_as_interrupted(doc, expected):
+    """With the owner known to be dead, "running" in the DB can only be a session nobody runs any more."""
+    assert await FakeSessionDocDB(doc).ended_session_status("t", owner_dead=True) == expected
+
+
 async def test_slow_lookup_falls_back_to_new_arrival(monkeypatch):
     """A DB slower than LOOKUP_TIMEOUT does not hold up the participant."""
     monkeypatch.setattr(db_module, "LOOKUP_TIMEOUT", 0.01)
     slow = FakeSessionDocDB({"status": "finished"}, delay=0.5)
     assert await slow.ended_session_status("t") is None
+
+
+class CapturingCollection:
+    """A Mongo collection that records `update_many` and `create_index` calls."""
+
+    def __init__(self):
+        self.updates: list[tuple] = []
+
+    async def create_index(self, *args, **kwargs):
+        """Accept the index."""
+
+    async def update_many(self, query, update):
+        """Record the call; report 2 modified docs."""
+        self.updates.append((query, update))
+        return type("Result", (), {"modified_count": 2})()
+
+
+async def test_survivor_sweep_is_limited_to_sessions_created_before_the_death():
+    """A survivor marking a dead worker's sessions passes a cutoff and records itself as detector."""
+    db = DB(uri="mongodb://unused")
+    sessions = CapturingCollection()
+    db.db = {"sessions": sessions, "participants": CapturingCollection()}
+    cutoff = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert await db.mark_interrupted("w2", detected_by="w1", before=cutoff) == 2
+    query, update = sessions.updates[0]
+    assert query["created_at"] == {"$lt": cutoff}
+    assert {"worker": "w2"} in query["$or"]
+    assert update[0]["$set"]["interrupted_detected_by"] == "w1"
+    await db.mark_interrupted("w2")                       # own startup sweep: no cutoff, self as detector
+    query, update = sessions.updates[1]
+    assert "created_at" not in query and update[0]["$set"]["interrupted_detected_by"] == "w2"
 
 
 async def test_without_a_db_nothing_is_marked_or_blocked():

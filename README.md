@@ -28,7 +28,8 @@ Conditions are presets in [config.yml](config.yml): `3h` (3 humans), `2h1ai`, `1
   mounted into the container, so no rebuild is needed.
 - Or override per run: `CONDITION=1h2ai docker compose up`.
 
-Fast test runs: `CHAT_SECONDS`, `VOTE_SECONDS`, `MIN_WAIT_SECONDS` and `RESULTS_KEEP_SECONDS` override durations, e.g.
+Fast test runs: `CHAT_SECONDS`, `VOTE_SECONDS`, `MIN_WAIT_SECONDS`, `RESULTS_KEEP_SECONDS` and
+`WORKER_TIMEOUT_SECONDS` override durations, e.g.
 `CONDITION=3h CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up`.
 An invalid config stops the backend with a one-line `CONFIG ERROR` that names the field.
 
@@ -48,7 +49,7 @@ Inspect data: `docker compose exec mongo mongosh experiment`, then e.g. `db.sess
 
 ```bash
 cd backend && python -m venv .venv && .venv/Scripts/pip install -r requirements-dev.txt   # (bin/ on macOS/Linux)
-.venv/Scripts/python -m pytest -q                        # 89 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart, shared lobby (fakeredis)
+.venv/Scripts/python -m pytest -q                        # 104 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart, shared lobby + worker failover (fakeredis)
 .venv/Scripts/python -m pylint app tests ../scripts/simulate.py ../scripts/load_test.py   # lint (config: pyproject.toml)
 # end-to-end against the running stack (start it with short durations first):
 CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up -d
@@ -76,6 +77,14 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
   can never both create a session for the same group. More workers: add a `backend-wN` service in
   `docker-compose.yml` and a line in `frontend/nginx.conf`'s upstream. Without `REDIS_URL`, a
   backend runs alone and matches in memory.
+- **A worker that dies.** Every worker writes a heartbeat key to Redis every 3 s that expires after
+  `durations.worker_timeout` (15 s). Each worker checks the others every 2 s. For a worker whose
+  heartbeat expired, one Lua script removes it from the worker list and drops its free seats; only
+  the worker whose script did that marks the dead worker's unfinished sessions `interrupted` in
+  MongoDB (`interrupted_detected_by` names it). Nobody is redirected to a dead worker. Its
+  participants see "Session interrupted" (or get a new seat if their session was still waiting):
+  the browser drops a stored worker it cannot reach and asks `/ws`. A worker that was only stalled,
+  not dead, notices on its next heartbeat and offers its waiting seats again.
 - **WebSocket protocol** ([backend/app/protocol.py](backend/app/protocol.py)): client sends
   `hello{token}`, `chat{text}`, `vote{target}`. Server sends `welcome{token}`, `snapshot`, `error`.
   Close code `4001` means "opened in another tab". Close code `4002` (after `session_ended{reason}`)
@@ -118,7 +127,8 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - **Sessions live in one worker's memory; Redis only for matching.** Sessions never interact, so
   sharding them over workers needs no shared session state, no pub/sub and no locks on timers.
   Redis holds only what workers must agree on (the waiting room and who owns which participant).
-  *A worker that dies takes its running sessions with it (see Known limitations).*
+  *A worker that dies takes its running sessions with it; they are marked `interrupted` about 15 s
+  later and the other workers carry on (see Known limitations).*
 - **Full snapshots instead of diffs.** Reconnects are trivial and there's no client-side state
   merging. Each update costs O(transcript), which is fine for 3 people and 2 minutes of chat.
 - **No auth, admin UI or export endpoints.** Researchers query MongoDB directly.
@@ -133,9 +143,13 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - A restart ends running sessions: they are marked `interrupted`, not resumed.
 - Each worker uses one CPU core. Two workers saturate at about 1,500 parallel sessions, about twice
   one process ([docs/load-test.md](docs/load-test.md)).
-- A worker that crashes and does not come back is not detected: its sessions stay `running` in the
-  DB and its participants' reconnects fail until it returns. A worker that restarts marks its own
-  sessions `interrupted`.
+- A dead worker is detected by a timeout, and a timeout cannot tell "dead" from "stalled for longer
+  than 15 s". A stalled worker is wrongly declared dead: its sessions are marked `interrupted` in the
+  DB although they keep running (a session that then finishes is set to `finished`;
+  `interrupted_detected_by` stays as a trace). Raise `WORKER_TIMEOUT_SECONDS` if that happens; the
+  cost is a longer wait for participants of a worker that really died.
+- Participants who arrive in the ~15 s between a worker's death and its detection can be sent to it;
+  they reconnect until it is declared dead (the failover load test: join p99 2 s, max 18 s).
 - A human who leaves mid-session is not replaced. Their seat goes silent and abstains.
 - Concealment depends on how human-like the AI's messages and timing are. That is not validated
   with real participants.
@@ -144,8 +158,8 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 
 - Measure LLM latency and tune pacing and the time cap from real data, then pilot with real
   participants to check whether people can spot the AI.
-- Detect dead workers (heartbeat keys with a TTL in Redis) and mark their sessions interrupted.
-  Resume (instead of only marking) sessions after a restart.
+- Resume (instead of only marking) sessions after a restart or a worker's death.
+- `restart: unless-stopped` for the workers, so a crashed worker comes back on its own.
 - A data export script (CSV per collection) and a minimal researcher dashboard.
 - Frontend tests (Playwright) in CI, plus a CI workflow running pytest and simulate.py for all conditions.
 

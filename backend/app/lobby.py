@@ -10,6 +10,7 @@ import logging
 import secrets
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import WebSocket
@@ -53,13 +54,16 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         self._dirty: set[str] = set()
         self._forget: dict[str, asyncio.Task] = {}          # session.id -> removal pending after RESULTS
         self._reaper: Optional[asyncio.Task] = None
+        self._heart: Optional[asyncio.Task] = None
         # Sessions whose seats are already queued in Redis but that do not exist here yet: the Redis
         # reply is still in flight. A client claiming one of those seats waits for the event.
         self._creating: dict[str, asyncio.Event] = {}
 
     def start(self) -> None:
-        """Start background work (with Redis: the reaper that returns unclaimed seats)."""
+        """Start background work. With Redis: the heartbeat, and the reaper that returns unclaimed seats
+        and cleans up after dead workers. Separate tasks, so a slow cleanup never delays a heartbeat."""
         if self.shared:
+            self._heart = asyncio.create_task(self._heartbeat())
             self._reaper = asyncio.create_task(self._reap())
 
     # ------------------------------------------------------------ seat routing
@@ -101,11 +105,16 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         if claimed and (found := await self._ready_free_seat(*claimed)):
             self._seat(*found, token)
             return Arrival(*found)
+        owner_dead = False
         if not claimed:
             elsewhere = await self.shared.reserved_worker(h) or await self.shared.owner_of(h)
             if elsewhere and elsewhere != self.worker:
-                return Arrival(redirect=elsewhere)
-        if reason := await self.ended_reason(token):
+                if await self.shared.is_alive(elsewhere):
+                    return Arrival(redirect=elsewhere)
+                # Owner dead: its session is gone. The DB tells "interrupted" (it was running) from
+                # "only waiting" (join a new session).
+                owner_dead = True
+        if reason := await self.ended_reason(token, owner_dead):
             return Arrival(ended=reason)
         return None
 
@@ -122,6 +131,8 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
             while (seat_ref := await self.shared.take_or_queue(new_id, humans[1:])) is not None:
                 worker, session_id, index = seat_ref
                 if worker != self.worker:
+                    if not await self.shared.is_alive(worker):
+                        continue    # seat of a dead worker not cleaned up yet: drop it
                     await self.shared.reserve(seat_ref, h)
                     return Arrival(new_token=token, redirect=worker)
                 if found := await self._ready_free_seat(session_id, index):
@@ -168,22 +179,62 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         return (session, seat) if not seat.is_ai and seat.token is None else None
 
     async def _reap(self) -> None:
-        """Put seats back into the shared waiting room when the client never reconnected to claim them."""
+        """Every REAP_EVERY seconds: put back seats whose client never reconnected to claim them, and
+        clean up after workers whose heartbeat expired."""
         while True:
             await asyncio.sleep(REAP_EVERY)
             try:
                 for session_id, index in await self.shared.expired():
                     if self._free_seat(session_id, index):
                         await self.shared.offer_seats(session_id, [index], front=True)
+                for dead in await self.shared.clear_dead_workers():
+                    await self._mark_dead(dead)
             except Exception as e:  # pylint: disable=broad-exception-caught  # retry on the next tick
                 log.warning("reaper failed: %s", e)
 
-    async def ended_reason(self, token: Optional[str]) -> Optional[str]:
+    async def _mark_dead(self, dead: str) -> None:
+        """`dead`'s heartbeat expired and this worker removed its seats: flag its unfinished sessions.
+
+        Only sessions created before now: if `dead` restarts this very moment, its new ones are live.
+        """
+        n = await self.db.mark_interrupted(dead, detected_by=self.worker, before=datetime.now(timezone.utc))
+        log.error("worker %s stopped sending heartbeats: removed its seats, marked %d unfinished "
+                  "session(s) interrupted", dead, n)
+
+    async def _heartbeat(self) -> None:
+        """Tell the other workers this one is alive, several times per timeout (a missed beat is fine)."""
+        timeout = self.cfg.durations.worker_timeout
+        registered = False    # the first successful beat adds this worker to the list: nothing to repair
+        while True:
+            try:
+                missing = await self.shared.heartbeat(timeout)
+                if missing and registered:
+                    await self._rejoin()
+                registered = True
+            except Exception as e:  # pylint: disable=broad-exception-caught  # retry on the next beat
+                log.warning("heartbeat failed: %s", e)
+            await asyncio.sleep(timeout / 5)
+
+    async def _rejoin(self) -> None:
+        """This worker was missing from the worker list: another worker declared it dead (it stalled
+        longer than the timeout) and removed its seats, or Redis lost its data. Offer the free seats of
+        our waiting sessions again. Running sessions carry on; MongoDB already calls them interrupted
+        until they finish (then "finished" overwrites it; `interrupted_detected_by` remains as a trace).
+        """
+        log.error("this worker (%s) had been declared dead by another worker; offering its waiting "
+                  "seats again", self.worker)
+        for s in self.sessions:
+            if s.phase == Phase.WAITING:
+                free = [str(i) for i, seat in enumerate(s.seats) if not seat.is_ai and seat.token is None]
+                await self.shared.offer_seats(s.id, free, front=True)
+
+    async def ended_reason(self, token: Optional[str], owner_dead: bool = False) -> Optional[str]:
         """For a token this process does not know: "interrupted"/"finished" if its session (from before a
-        restart) cannot be rejoined, else None (new arrival). Known tokens never touch the DB."""
+        restart, or of a dead worker) cannot be rejoined, else None (new arrival). Known tokens never
+        touch the DB. `owner_dead`: see DB.ended_session_status."""
         if not token or token in self.by_token:
             return None
-        return await self.db.ended_session_status(token)
+        return await self.db.ended_session_status(token, owner_dead)
 
     # ----------------------------------------------------------- connections
     async def attach(self, session: Session, seat: Seat, ws: WebSocket) -> None:
@@ -294,5 +345,6 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
             s.stop()
         for t in self._forget.values():
             t.cancel()
-        if self._reaper:
-            self._reaper.cancel()
+        for t in (self._reaper, self._heart):
+            if t:
+                t.cancel()

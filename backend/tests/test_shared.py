@@ -1,65 +1,16 @@
-"""Several workers sharing one waiting room in Redis (fakeredis): matching, redirects, hand-over, cleanup."""
+"""Several workers sharing one waiting room in Redis (fakeredis): matching, redirects, hand-over, cleanup.
+
+The `server` fixture and the helpers (make_lobby, make_worker, hello, join_via, server_list) are in
+conftest.py, shared with test_failover.py.
+"""
 import asyncio
 
-import fakeredis
-import pytest
-from conftest import FakeWS, make_cfg
+from conftest import hello, join_via, make_lobby, make_worker, server_list
 
 from app import lobby as lobby_module
 from app import shared as shared_module
-from app.db import NullDB, hash_token
-from app.lobby import Manager
+from app.db import hash_token
 from app.session import Phase
-from app.shared import OPEN, SharedLobby
-
-
-@pytest.fixture(name="server")
-def fixture_server():
-    """One fake Redis server that all workers in a test talk to."""
-    return fakeredis.FakeServer()
-
-
-def make_lobby(server, worker):
-    """A worker's SharedLobby on its own connection to the shared fake server.
-
-    fakeredis answers without ever yielding, so concurrent workers would never interleave. Real Redis
-    is a network round trip, so every command here first lets other tasks run; races can show up.
-    """
-    client = fakeredis.FakeAsyncRedis(server=server, decode_responses=True)
-    send = client.execute_command
-
-    async def network_like(*args, **options):
-        await asyncio.sleep(0)
-        return await send(*args, **options)
-
-    client.execute_command = network_like
-    return SharedLobby(client, worker)
-
-
-def make_worker(server, worker, condition="3h", **durations):
-    """A Manager for `worker` using the shared waiting room, with background work started."""
-    m = Manager(make_cfg(condition, **durations), NullDB(), shared=make_lobby(server, worker))
-    m.start()
-    return m
-
-
-async def hello(m, token=None):
-    """Send a `hello` to worker `m`; if it seats the participant, attach a fake socket."""
-    arrival = await m.arrive(token)
-    if arrival.session:
-        await m.attach(arrival.session, arrival.seat, FakeWS())
-    return arrival
-
-
-async def join_via(entry_worker, workers, token=None):
-    """Like a browser: hello at `entry_worker`, follow one redirect. Returns (arrival, token, worker)."""
-    a = await hello(entry_worker, token)
-    token = a.new_token or token
-    if a.redirect:
-        target = workers[a.redirect]
-        a = await hello(target, token)
-        return a, token, target
-    return a, token, entry_worker
 
 
 # ------------------------------------------------------------------ SharedLobby itself
@@ -115,11 +66,6 @@ async def test_reset_removes_only_own_leftovers(server):
     await w1.reset_worker()
     assert await server_list(w1) == ["w2|s2|b"]
     assert await w1.expired() == []
-
-
-async def server_list(lob):
-    """Everything in the shared open-seat list."""
-    return await lob.r.lrange(OPEN, 0, -1)
 
 
 # ------------------------------------------------------------------ two workers

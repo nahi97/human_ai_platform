@@ -7,6 +7,7 @@
 #   VOTE_SECONDS      -> durations.vote
 #   MIN_WAIT_SECONDS  -> durations.min_wait (fixed value, e.g. 0 for test runs)
 #   RESULTS_KEEP_SECONDS -> durations.results_keep
+#   WORKER_TIMEOUT_SECONDS -> durations.worker_timeout
 
 active_condition: 2h1ai
 
@@ -28,6 +29,8 @@ durations:            # seconds
   min_wait: [6, 15]   # randomized minimum waiting time from first human's arrival
   results_keep: 600   # a finished session stays in memory this long (a refresh shows the results),
                       # then is dropped; returning participants then see "session finished"
+  worker_timeout: 15  # several workers: one silent this long is declared dead, its sessions are
+                      # marked interrupted. Too short can wrongly kill a worker that only stalls.
 
 # Feedback between rounds: "tally" = anonymous vote counts, "none" = no feedback
 feedback: tally

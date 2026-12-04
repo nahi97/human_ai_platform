@@ -18,6 +18,9 @@ docker run --rm --network human_ai_platform_default -v "$PWD/scripts:/s:ro" pyth
   sh -c "pip install -q websockets==17.4 && python /s/load_test.py --condition 3h --sessions 300 --url ws://frontend/ws"
 ```
 
+Failover test: add `--reconnect` (clients then reconnect like the browser and count "session
+interrupted" as an outcome) and run `docker compose kill backend-w2` while the test runs.
+
 Watch the server meanwhile with `docker stats`. The load generator shares the machine's CPU with
 the server, so the numbers are an upper bound on latency.
 
@@ -109,3 +112,25 @@ should add roughly the same again until nginx, Redis or MongoDB become the limit
 Echo (sender sees their own line) is reported here instead of fanout: with several generators, most
 groups mix participants from different generators, and a generator can only time lines its own
 participants sent.
+
+## A worker killed mid-run (branch `worker_failover`, 2026-12-04)
+
+150 sessions (450 participants) joining over 60 s, `--reconnect`, one generator. After 38 s, while
+participants were still arriving, `docker compose kill backend-w2` (SIGKILL, like a crash). Worker
+timeout 15 s.
+
+| | Result |
+|---|---|
+| w2 declared dead | 17 s after the kill (w1's log: "removed its seats, marked 34 unfinished session(s) interrupted") |
+| w2's sessions | 33 running → `interrupted`, their 99 participants got "session interrupted"; 1 waiting → its members got new seats on w1 |
+| Everyone else | 117 sessions finished on w1 (351 participants), 0 failures |
+| Latency | echo p99 7.4 ms; join p50 6.6 ms, p95 61 ms, p99 2.0 s, max 18 s (arrivals sent to w2 before it was declared dead) |
+| Redis afterwards | `workers = {w1}`, 0 seats and no pending set of w2 |
+| w2 restarted | listed again within seconds; its startup sweep found nothing left to mark |
+
+The first run of this test, before nginx got a 2 s connect timeout, had join p95 = 23 s: nginx waited
+up to 60 s on the dead container's address before trying w1 (see the dev log in
+[decisions.md](decisions.md)).
+
+A normal run afterwards (300 sessions, both workers alive, no `--reconnect`): 900 / 900 finished,
+echo p99 6.7 ms, so heartbeats and the extra checks cost nothing visible.

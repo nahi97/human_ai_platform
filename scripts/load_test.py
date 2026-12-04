@@ -15,6 +15,11 @@ Measured, in milliseconds on this machine's clock (send and receive happen here,
   vote    send a vote -> first snapshot that reflects it (or shows the phase has moved on)
 plus snapshot sizes (snapshots are full state, so they grow with the chat) and every failure.
 
+--reconnect makes clients behave like the browser when a connection drops (for failover tests, e.g.
+`docker compose kill backend-w2` mid-run): retry with backoff, ask /ws instead once their worker does
+not answer, and count "session interrupted" as an outcome, not a failure.
+Without it, any dropped connection is a failure.
+
 The load generator and the server share this machine's CPU, so treat the numbers as an upper bound
 on latency; for clean numbers, run the script on another machine. Watch the server with `docker stats`.
 Requires: pip install websockets
@@ -49,6 +54,9 @@ class Stats:  # pylint: disable=too-many-instance-attributes  # one list per met
     failures: list[str] = field(default_factory=list)
     finished: int = 0
     redirects: int = 0
+    reconnects: int = 0
+    ended: Counter = field(default_factory=Counter)        # session_ended reason -> clients
+    rejoined: int = 0                                      # clients seated in a second session
     sent_at: dict[str, tuple[float, str]] = field(default_factory=dict)   # chat text -> (send time, sender)
 
 
@@ -71,40 +79,83 @@ class FakeHuman:  # pylint: disable=too-few-public-methods,too-many-instance-att
         self.chat_no = 0
         self.stage = "waiting for its ramp-up slot"   # where it got stuck, for the failure report
         self.joined = False
+        self.token: str | None = None
+        self.opened = False                            # did the current socket connect at all?
+        self.seated = False                            # did it get a snapshot?
 
     async def run(self, start_delay: float) -> None:
-        """Wait for its slot in the ramp-up, then play one session; failures are recorded, not raised."""
+        """Wait for its slot in the ramp-up, then play until RESULTS (or "session ended"); failures are
+        recorded, not raised."""
         await asyncio.sleep(start_delay)
         try:
-            await asyncio.wait_for(self._play(), timeout=self.args.timeout)
-            self.stats.finished += 1
+            ended = await asyncio.wait_for(self._play(), timeout=self.args.timeout)
+            if ended:
+                self.stats.ended[ended] += 1
+            else:
+                self.stats.finished += 1
         except asyncio.TimeoutError:
             self.stats.failures.append(f"{self.name}: no RESULTS within {self.args.timeout}s ({self.stage})")
         except Exception as e:  # pylint: disable=broad-exception-caught  # count every failure kind, keep going
             self.stats.failures.append(f"{self.name}: {type(e).__name__} while {self.stage}: {e}")
 
-    async def _play(self) -> None:
-        """Connect, following redirects to the worker that holds the seat (like the browser does)."""
-        t0 = now_ms()
-        url, token = self.args.url, None
-        for _ in range(4):
-            hop = await self._connection(url, token, t0)
-            if hop is None:
-                return
-            token, worker = hop
-            self.stats.redirects += 1
-            url = f"{self.args.url.rstrip('/')}/{worker}"
-        raise RuntimeError("redirected too often")
+    async def _play(self) -> str | None:
+        """Connect, following redirects to the worker that holds the seat (like the browser does).
 
-    async def _connection(self, url: str, token: str | None, t0: float) -> tuple[str | None, str] | None:
+        Returns None at RESULTS, or the reason from a `session_ended` message.
+        """
+        t0 = now_ms()
+        worker: str | None = None
+        redirects = attempt = 0
+        while True:
+            url = f"{self.args.url.rstrip('/')}/{worker}" if worker else self.args.url
+            self.opened = self.seated = False
+            try:
+                outcome = await self._connection(url, t0)
+            except (OSError, websockets.exceptions.WebSocketException):
+                if not self.args.reconnect:
+                    raise
+                self.stats.reconnects += 1
+                if self.seated:
+                    redirects = 0                  # like the browser: a snapshot ends a redirect chain
+                if not self.opened:
+                    worker = None                  # worker unreachable: ask any worker, like the browser
+                attempt += 1
+                await asyncio.sleep(min(0.5 * 2 ** attempt, 5))
+                continue
+            kind, value = outcome
+            if kind != "redirect":
+                return value
+            self.stats.redirects += 1
+            worker = value
+            redirects += 1
+            if redirects <= 3:                     # browser: MAX_REDIRECTS at once, then normal backoff
+                attempt = 0
+            elif not self.args.reconnect:
+                raise RuntimeError("redirected too often")
+            else:
+                attempt += 1                       # e.g. sent to a worker that died but is not declared dead yet
+                await asyncio.sleep(min(0.5 * 2 ** attempt, 5))
+
+    def _new_seat(self, token: str) -> None:
+        """A `welcome` with a new token: a first seat, or a new session after the old one was lost."""
+        if self.token is not None and self.joined:
+            self.stats.rejoined += 1
+            self.seen_ids.clear()
+            self.voted.clear()
+            self.vote_pending = None
+            self.next_chat = 0.0
+        self.token = token
+
+    async def _connection(self, url: str, t0: float) -> tuple[str, str | None]:
         """One socket: wait for the next snapshot or chat tick, whichever comes first.
 
-        Returns None at RESULTS, or (token, worker) when the server redirects this client.
+        Returns ("results", None), ("ended", reason), or ("redirect", worker).
         """
         self.stage = "connecting"
         async with websockets.connect(url, max_size=None) as ws:
+            self.opened = True
             self.stage = "waiting for the first snapshot"
-            await ws.send(json.dumps({"type": "hello", "token": token}))
+            await ws.send(json.dumps({"type": "hello", "token": self.token}))
             phase = ""
             while True:
                 wait = None
@@ -117,13 +168,16 @@ class FakeHuman:  # pylint: disable=too-few-public-methods,too-many-instance-att
                     continue
                 msg = json.loads(raw)
                 if msg["type"] == "welcome":
-                    token = msg["token"]
+                    self._new_seat(msg["token"])
                 elif msg["type"] == "redirect":
-                    return token, msg["worker"]
+                    return "redirect", msg["worker"]
+                elif msg["type"] == "session_ended":
+                    return "ended", msg["reason"]
                 elif msg["type"] == "error":
                     self.stats.server_errors[msg.get("code", "?")] += 1
                 if msg["type"] != "snapshot":
                     continue
+                self.seated = True
                 if not self.joined:
                     self.stats.join.append(now_ms() - t0)
                     self.joined = True
@@ -131,7 +185,7 @@ class FakeHuman:  # pylint: disable=too-few-public-methods,too-many-instance-att
                 phase = msg["phase"]
                 self.stage = f"in phase {phase}"
                 if await self._on_snapshot(ws, msg):
-                    return None
+                    return "results", None
 
     async def _chat(self, ws) -> None:
         """Send one uniquely numbered chat line and schedule the next one."""
@@ -181,6 +235,9 @@ def report(stats: Stats, clients: int, sessions: int, wall: float) -> None:
     """Print the latency table, snapshot sizes and failures."""
     print(f"\nclients {clients} ({sessions} sessions), finished {stats.finished}, "
           f"failed {len(stats.failures)}, wall time {wall:.1f} s")
+    if stats.ended or stats.reconnects or stats.rejoined:
+        print(f"session ended: {dict(stats.ended) or 0}, reconnects {stats.reconnects}, "
+              f"seated in a second session {stats.rejoined}")
     print(f"{'':8}{'n':>7}{'p50':>9}{'p95':>9}{'p99':>9}{'max':>9}   (ms)")
     for name in ("join", "echo", "fanout", "vote"):
         v = getattr(stats, name)
@@ -211,6 +268,8 @@ async def main() -> int:
     ap.add_argument("--chat-interval", type=float, default=3.0, help="mean seconds between a client's chat lines")
     ap.add_argument("--ramp", type=float, default=5.0, help="seconds over which clients connect")
     ap.add_argument("--timeout", type=float, default=300, help="seconds a client may take to reach RESULTS")
+    ap.add_argument("--reconnect", action="store_true",
+                    help="reconnect after a dropped connection like the browser (failover tests)")
     args = ap.parse_args()
 
     clients = args.sessions * HUMANS[args.condition]
