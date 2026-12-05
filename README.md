@@ -3,7 +3,8 @@
 Three participants (Player A/B/C) chat in real time for 2 rounds and vote on who should be the
 **Decision Maker**. Some seats can be AI agents. Participants never learn which seats are human
 (blind condition). Stack: React + Vite + TypeScript, FastAPI, MongoDB, Redis, Docker Compose.
-Two backend workers share the load; Redis matches participants across them.
+Two backend workers share the load and take over from each other when one dies; together they run
+about 700 sessions at the same time comfortably (see [Scaling and failures](#scaling-and-failures)).
 
 ## Run (one command)
 
@@ -68,32 +69,16 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
   Clients get a full **snapshot** after every change (phase, round, deadline, transcript, own vote,
   tallies, result), so reconnecting just means receiving the current snapshot. Deadlines are epoch
   timestamps sent with `server_now`, and the client corrects for clock skew.
-- **Several workers** ([backend/app/shared.py](backend/app/shared.py)). Each session lives entirely
-  on one backend worker (timers, chat, votes, AI agents). Redis only holds the shared waiting room:
-  free seats, oldest first, plus which worker owns each participant. A new participant connects to
-  `/ws` (nginx picks any worker). If the free seat is on another worker, the server sends
-  `redirect{worker}` and the browser reconnects to `/ws/<worker>`, which nginx routes to that worker.
-  "Take the oldest seat, or else queue my new session's seats" is one Lua script, so two workers
-  can never both create a session for the same group. More workers: add a `backend-wN` service in
-  `docker-compose.yml` and a line in `frontend/nginx.conf`'s upstream. Without `REDIS_URL`, a
-  backend runs alone and matches in memory.
-- **A worker that dies.** Every worker writes a heartbeat key to Redis every 3 s that expires after
-  `durations.worker_timeout` (15 s). Each worker checks the others every 2 s. For a worker whose
-  heartbeat expired, one Lua script removes it from the worker list and drops its free seats; only
-  the worker whose script did that marks the dead worker's unfinished sessions `interrupted` in
-  MongoDB (`interrupted_detected_by` names it). Nobody is redirected to a dead worker. Its
-  participants see "Session interrupted" (or get a new seat if their session was still waiting):
-  the browser drops a stored worker it cannot reach and asks `/ws`. A worker that was only stalled,
-  not dead, notices on its next heartbeat and offers its waiting seats again.
 - **WebSocket protocol** ([backend/app/protocol.py](backend/app/protocol.py)): client sends
   `hello{token}`, `chat{text}`, `vote{target}`. Server sends `welcome{token}`, `snapshot`, `error`.
   Close code `4001` means "opened in another tab". Close code `4002` (after `session_ended{reason}`)
-  means the token's session, from before a server restart, cannot be rejoined. Close code `4003`
-  (after `redirect{worker}`) means "reconnect to that worker now".
+  means the token's session cannot be rejoined (it finished, or its worker restarted or died).
+  Close code `4003` (after `redirect{worker}`) means "reconnect to that worker now".
 - **Blind condition.** Snapshots are built from a field whitelist and contain labels only. There is
   no participant type, persona, seat count, typing indicator or presence indicator. A test serializes
   every snapshot in every phase of every condition and fails on any type information.
-- **Waiting room.** Arrivals fill the oldest session that has a free human seat. A disconnected
+- **Waiting room.** Arrivals fill the oldest session that has a free human seat, on any worker (see
+  [Scaling and failures](#scaling-and-failures)). A disconnected
   waiting human keeps their seat for a 5 s grace period, after which the next arrival can take it.
   Labels are shuffled per session.
 - **Voting.** One vote per round, final once cast. Self-votes are allowed and a missing vote counts
@@ -111,14 +96,101 @@ WAITING → STARTING → [DISCUSSION → VOTING → ROUND_RESULT] × rounds → 
 - **Persistence.** Writes to MongoDB (`sessions`, `participants`, `messages`, `votes`, with
   timestamps; results are embedded in the session) go through one ordered async queue. A failed
   write is logged and never stops a session.
-- **Restarts.** Live state is in memory, so a restart ends running sessions. On startup a worker
-  marks every unfinished session **of its own** (`worker` field) `status: "interrupted"` (`interrupted_in` keeps whether it was
-  `waiting` or `running`). Participant docs store a SHA-256 hash of the token, so a participant who
-  comes back after the restart sees "session interrupted" or "session finished" instead of being
-  put into a new session. Someone who was only waiting gets a new seat.
 - **Memory cleanup.** A finished session stays in memory for `durations.results_keep` (600 s), so
   a refresh still shows the results. Then it is dropped; a participant who comes back later sees
   "session finished" (looked up in MongoDB).
+
+## Scaling and failures
+
+### The picture
+
+```
+                 /ws      -> any worker (round robin)
+ browser ──► nginx
+                 /ws/w2   -> exactly worker w2
+                    │                    │
+              ┌─────▼──────┐       ┌─────▼──────┐
+              │ backend-w1 │       │ backend-w2 │   each runs ITS OWN sessions in memory:
+              │ sessions…  │       │ sessions…  │   timers, chat, votes, AI agents
+              └──┬──────┬──┘       └──┬──────┬──┘
+                 │      └─── Redis ───┘      │      shared: waiting room, which worker owns
+                 │                           │      which participant, heartbeats
+                 └──────── MongoDB ──────────┘      permanent record: sessions, messages, votes
+```
+
+A session never talks to another session, so each one lives entirely on **one** worker and the
+workers share nothing about a running session. Chat and votes therefore never touch Redis; Redis
+is only needed to put participants together and to notice a dead worker
+([backend/app/shared.py](backend/app/shared.py)).
+
+### How a participant gets a seat
+
+1. The browser connects to `/ws`; nginx hands the connection to any worker.
+2. That worker asks Redis for the **oldest free seat on any worker**. If there is none, it creates a
+   new session itself and offers its other seats. Both happen in one Lua script, so two workers can
+   never both open a session for the same group of arrivals.
+3. If the seat is on this worker, the participant is seated. If it is on another worker, the seat is
+   reserved for them (30 s) and the server replies `redirect{worker: "w2"}`. The browser remembers
+   `w2` and reconnects to `/ws/w2`, which nginx sends straight to w2, which claims the reservation.
+4. From then on everything for that session happens on w2. A refresh goes straight to `/ws/w2`.
+
+About half of new participants need this one extra hop; it adds a few milliseconds.
+
+### What happens when…
+
+| Event | Participants see | MongoDB says |
+|---|---|---|
+| Refresh or a short network drop | the same seat again, with the current state | nothing changes |
+| Same participant opens a second tab | new tab takes over, old one shows "Opened in another tab" | `replaced_by_new_tab` event |
+| A worker restarts (`docker compose restart backend-w1`) | its running sessions: "Session interrupted"; waiting: a new seat; finished: "Session finished" | on startup the worker marks its own unfinished sessions `interrupted` |
+| A worker crashes and stays down | the same, about 15 s later; new arrivals go to the other worker | the surviving worker marks the dead worker's sessions `interrupted` (`interrupted_detected_by`) |
+| A worker freezes for over 15 s, then recovers | sessions carry on | marked `interrupted` while frozen (a false alarm), later `finished`; `interrupted_detected_by` stays as a trace |
+| MongoDB is down | sessions carry on | writes during the outage are lost (each failure is logged) |
+
+How the pieces work:
+
+- **Recognising returning participants.** Participant docs store a SHA-256 hash of the token (never
+  the token), so a worker that does not know a token can look up what happened to its session.
+- **Detecting a dead worker.** Every worker writes a heartbeat key to Redis every 3 s that expires
+  after `durations.worker_timeout` (15 s, `WORKER_TIMEOUT_SECONDS`); every 2 s each worker checks the
+  others. For a worker whose key expired, one Lua script removes it from the worker list and drops
+  its free seats; only the worker whose script did that marks its sessions in MongoDB, so the
+  clean-up happens exactly once. Nobody is redirected to a dead worker.
+- **The browser** forgets a stored worker it cannot reach and asks `/ws` again; a live worker then
+  either sends it back (worker alive) or tells it "Session interrupted" (worker declared dead).
+- **Wrong alarms.** A timeout cannot tell "dead" from "frozen for longer than the timeout". A frozen
+  worker that wakes up notices it was declared dead and offers its waiting seats again.
+
+### How much load
+
+Measured with [scripts/load_test.py](scripts/load_test.py): fake participants in condition `3h`
+(the most traffic), each sending a chat line every ~3 s, which is far more than real people do.
+Full results: [docs/load-test.md](docs/load-test.md).
+
+| Sessions at the same time | Participants | All finished? | Chat delay, 99th percentile | CPU per worker |
+|---:|---:|---|---:|---:|
+| 300 | 900 | yes | 7 ms | low |
+| 700 | 2,100 | yes | 30–50 ms | ~65 % |
+| 1,500 | 4,500 | yes | ~350 ms | ~90 % (the limit) |
+
+- **Comfortable: about 700 sessions. Limit: about 1,500.** One worker alone collapsed at 1,500.
+- **To survive losing a worker, plan for about 700**: that is what one worker must carry alone
+  until the other is back. Each additional worker adds roughly another 700 (not measured beyond two).
+- **Real participants** chat far less than the test, so real capacity is probably several times
+  higher. Typical online experiments run a few dozen groups at once.
+- **AI conditions** are limited by the LLM API (rate limits, response time), not by these numbers.
+  That has not been measured (no API key in development).
+- A worker killed during a 150-session run: the other worker declared it dead after 17 s, its
+  sessions were marked `interrupted`, everyone else finished, 0 failures.
+
+### Adding a worker
+
+1. In `docker-compose.yml`, copy the `backend-w2` block as `backend-w3` with `WORKER_ID: w3`.
+2. In `frontend/nginx.conf`, add `server backend-w3:8000;` to the `upstream` block (`/ws/w3` is
+   routed automatically).
+3. `docker compose up -d --build` (the nginx config is built into the frontend image).
+
+Without `REDIS_URL`, a backend runs alone and matches participants in memory.
 
 ## Key decisions & trade-offs
 
@@ -143,6 +215,9 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - A restart ends running sessions: they are marked `interrupted`, not resumed.
 - Each worker uses one CPU core. Two workers saturate at about 1,500 parallel sessions, about twice
   one process ([docs/load-test.md](docs/load-test.md)).
+- An outage of **Redis** itself was not tested. Running sessions do not use Redis and should carry
+  on, but new arrivals cannot be placed until it is back, and after an outage longer than the
+  worker timeout the workers may wrongly declare each other dead (the false alarm above).
 - A dead worker is detected by a timeout, and a timeout cannot tell "dead" from "stalled for longer
   than 15 s". A stalled worker is wrongly declared dead: its sessions are marked `interrupted` in the
   DB although they keep running (a session that then finishes is set to `finished`;
@@ -171,7 +246,8 @@ backend/app/               config.py, session.py (state machine), lobby.py (seat
                            shared.py (Redis waiting room), protocol.py (snapshots), voting.py, db.py,
                            ai/ (agent, llm, scripted, dedupe)
 backend/tests/             pytest suite
-frontend/src/              App.tsx (screens), ws.ts (connection, token, countdown)
+frontend/src/              App.tsx (screens), ws.ts (connection, token, worker, countdown)
+frontend/nginx.conf        routes /ws to any worker and /ws/<worker> to that worker
 scripts/simulate.py        headless end-to-end check over WebSocket
 scripts/load_test.py       load test: many parallel sessions, latency percentiles
 docs/decisions.md          decisions + dev log

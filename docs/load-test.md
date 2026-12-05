@@ -134,3 +134,22 @@ up to 60 s on the dead container's address before trying w1 (see the dev log in
 
 A normal run afterwards (300 sessions, both workers alive, no `--reconnect`): 900 / 900 finished,
 echo p99 6.7 ms, so heartbeats and the extra checks cost nothing visible.
+
+### Capacity re-measured with failover (2026-12-04)
+
+The 700- and 1,500-session runs from "Two workers" above, repeated with the failover code (same
+settings, four generators, workers restarted before each run). Echo is the range over the four
+generators.
+
+| Sessions | Finished | echo p50 / p95 / p99 (ms) | Backend CPU (average while busy) | Before failover |
+|---:|---:|---|---|---|
+| 700, run 1 | 2,100 / 2,100 | 2.4 / 16–17 / 43–50 | 66 % + 68 % | 2.2 / 7.4 / 25, 63 % + 68 % |
+| 700, run 2 | 2,100 / 2,100 | 2.5 / 9–10 / 30–33 | 67 % + 65 % | |
+| 1,500 | 4,500 / 4,500 | 20 / 274–278 / 337–351 | 90 % + 90 % | 14 / 310 / 610, 90 % + 91 % |
+
+No change in capacity: the two 700 runs differ from each other as much as from the earlier run, and
+1,500 came out slightly better than before. At 1,500 both workers ran at ~100 % CPU for long
+stretches, and neither was wrongly declared dead (no "declared dead" in the logs, both still
+listed); heartbeats run every 3 s against a 15 s timeout. Join at 1,500: p50 0.1–0.2 s, p95
+5.4–5.6 s (4,500 participants arriving within 20 s on saturated workers). Redis held 0 free
+seats after every run.
