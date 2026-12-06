@@ -62,7 +62,8 @@ async def test_dead_worker_is_cleared_exactly_once(server):
     await w1.offer_seats("s1", ["1"])
     await w3.reserve(("w2", "s2", "0"), "h")
     await w2.r.delete("worker:w2:alive")                 # w2 stops beating; its key expires
-    results = await asyncio.gather(w1.clear_dead_workers(), w3.clear_dead_workers())
+    # steady=0: the survivors may judge at once (the wait after their own start is tested elsewhere)
+    results = await asyncio.gather(w1.clear_dead_workers(0), w3.clear_dead_workers(0))
     assert sorted(results) == [[], ["w2"]]
     assert await server_list(w1) == ["w1|s1|1"]
     assert await w1.r.exists("lobby:pending:w2") == 0
@@ -75,7 +76,7 @@ async def test_live_worker_is_never_cleared(server):
     await w1.heartbeat(5)
     await w2.heartbeat(5)
     await w2.offer_seats("s2", ["1"])
-    assert await w1.clear_dead_workers() == []
+    assert await w1.clear_dead_workers(0) == []
     assert await server_list(w1) == ["w2|s2|1"]
 
 
@@ -84,12 +85,12 @@ async def test_survivor_marks_the_dead_workers_sessions(server, monkeypatch):
     """When w2 stops beating, w1 removes w2's seats and flags w2's sessions in the DB (only once)."""
     monkeypatch.setattr(lobby_module, "REAP_EVERY", 0.02)
     db = MarkingDB()
-    w1 = make_worker(server, "w1", db=db, worker_timeout=5)
-    w2 = make_worker(server, "w2", worker_timeout=5, min_wait=[10, 10])
+    w1 = make_worker(server, "w1", db=db, worker_timeout=0.3)
+    w2 = make_worker(server, "w2", worker_timeout=0.3, min_wait=[10, 10])
     await asyncio.sleep(0.01)
     await hello(w2)                                       # w2 has a waiting session, seats queued
     await kill(w2)
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.6)                              # w1 judges others once it has beaten for 0.3 s
     assert [(w, by) for w, by, _ in db.marked] == [("w2", "w1")]
     assert db.marked[0][2] is not None                    # only sessions created before the death
     assert await server_list(w1.shared) == []
@@ -139,6 +140,7 @@ async def test_worker_wrongly_declared_dead_offers_its_seats_again(server):
     """A worker that only stalled finds itself removed on its next beat and re-offers its waiting seats."""
     w1 = make_worker(server, "w1", min_wait=[10, 10], worker_timeout=0.1)   # beats every 0.02 s
     other = make_lobby(server, "w2")
+    await other.heartbeat(5)                              # a judging worker is beating itself
     await asyncio.sleep(0.01)
     a = await hello(w1)
     resume = asyncio.Event()
@@ -150,12 +152,12 @@ async def test_worker_wrongly_declared_dead_offers_its_seats_again(server):
 
     w1.shared.heartbeat = stalled_beat                    # the next beat hangs: a stalled worker
     await asyncio.sleep(0.15)                             # longer than the timeout
-    assert await other.clear_dead_workers() == ["w1"]
+    assert await other.clear_dead_workers(0) == ["w1"]
     assert await server_list(other) == []
     resume.set()                                          # it wakes up again
     await asyncio.sleep(0.05)
     assert sorted(await server_list(other)) == [f"w1|{a.session.id}|1", f"w1|{a.session.id}|2"]
-    assert await other.r.smembers("workers") == {"w1"}
+    assert await other.r.smembers("workers") == {"w1", "w2"}   # w1 listed again
     w1.shutdown()
 
 

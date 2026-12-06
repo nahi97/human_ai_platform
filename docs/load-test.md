@@ -153,3 +153,24 @@ stretches, and neither was wrongly declared dead (no "declared dead" in the logs
 listed); heartbeats run every 3 s against a 15 s timeout. Join at 1,500: p50 0.1–0.2 s, p95
 5.4–5.6 s (4,500 participants arriving within 20 s on saturated workers). Redis held 0 free
 seats after every run.
+
+## Redis outage (2026-12-06)
+
+60 sessions (180 participants) joining over 40 s with `--reconnect`, condition `3h`, chat 20 s, vote
+5 s. After 15 s, while participants were still arriving and the first sessions were chatting, Redis
+was either frozen (`docker compose pause redis`, then `unpause`) or crashed (`docker compose kill
+redis`, then `start` 20 s later; it reloads its last snapshot from disk).
+
+| Outage | Before the fixes | After the fixes | Join p95 / max after (s) |
+|---|---|---|---:|
+| frozen 8 s | 177 / 180 finished, 3 stuck | 180 / 180 | 6.4 / 8.4 |
+| frozen 30 s | 177 / 180, 3 stuck | 180 / 180 | 32.0 / 32.1 |
+| crashed 20 s | 171 / 180, 9 stuck, one worker wrongly declared dead | 180 / 180 (3 runs) | 22.0 / 26.1 |
+
+Chat in running sessions was never affected (echo p99 3.5–5.5 ms in every run): a running session
+does not use Redis. Arrivals during the outage got "try again later" and were placed once Redis was
+back, so the join time is the outage length. What went wrong before, and the fixes, are in
+[decisions.md](decisions.md) ("Redis outages" and the dev log).
+
+A normal 300-session run afterwards (no outage): 900 / 900 finished, echo p99 7.3 ms, no warnings
+in the logs.

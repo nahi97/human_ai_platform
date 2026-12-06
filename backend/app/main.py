@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from redis.asyncio import Redis
 
 from .ai.agent import make_agent_factory
 from .ai.llm import LLM
@@ -18,7 +17,7 @@ from .db import DB
 from .lobby import Manager
 from .protocol import CLOSE_REDIRECT, CLOSE_SESSION_ENDED, redirect, session_ended
 from .session import Seat, Session
-from .shared import SharedLobby
+from .shared import SharedLobby, connect
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -70,7 +69,7 @@ async def connect_shared(worker: str) -> Optional[SharedLobby]:
     if not url:
         log.info("worker %s: single process, waiting room in memory", worker)
         return None
-    shared = SharedLobby(Redis.from_url(url, decode_responses=True), worker)
+    shared = SharedLobby(connect(url), worker)
     try:
         await shared.reset_worker()
     except Exception as e:  # pylint: disable=broad-exception-caught  # start anyway; arrivals retry later

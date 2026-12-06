@@ -20,6 +20,9 @@ Open **http://localhost:3000**.
 - **Port 3000 taken?** Set `FRONTEND_PORT=3001` (or any free port).
 - **LLM agent (optional):** `cp .env.example .env` and set `ANTHROPIC_API_KEY`. Without a key, AI
   seats use a scripted agent, so the app always runs.
+- **Restarts on its own:** a container that crashes comes back within seconds
+  (`restart: unless-stopped`). Containers still running when Docker Desktop quits also start again
+  when it opens. `docker compose stop` (or `down`) stops them for good.
 
 ## Switch conditions
 
@@ -50,7 +53,7 @@ Inspect data: `docker compose exec mongo mongosh experiment`, then e.g. `db.sess
 
 ```bash
 cd backend && python -m venv .venv && .venv/Scripts/pip install -r requirements-dev.txt   # (bin/ on macOS/Linux)
-.venv/Scripts/python -m pytest -q                        # 104 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart, shared lobby + worker failover (fakeredis)
+.venv/Scripts/python -m pytest -q                        # 118 tests: config, state machine, voting, lobby, AI agent, LLM layer, no-type-leak, restart, shared lobby + worker failover + Redis trouble (fakeredis)
 .venv/Scripts/python -m pylint app tests ../scripts/simulate.py ../scripts/load_test.py   # lint (config: pyproject.toml)
 # end-to-end against the running stack (start it with short durations first):
 CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose up -d
@@ -58,6 +61,12 @@ CONDITION=1h2ai CHAT_SECONDS=15 VOTE_SECONDS=6 MIN_WAIT_SECONDS=0 docker compose
 ```
 
 Load test (many parallel sessions, latency percentiles): see [docs/load-test.md](docs/load-test.md).
+
+**On GitHub (CI).** Every push runs [.github/workflows/ci.yml](.github/workflows/ci.yml) on GitHub's
+servers: the unit tests and lint, then the whole stack in Docker with one `simulate.py` session per
+condition (three jobs in parallel). The result is the tick or cross next to each commit; the Actions
+tab shows the output and, when a job fails, the server logs. You can also start it by hand there
+(CI → Run workflow).
 
 ## How it works
 
@@ -143,8 +152,10 @@ About half of new participants need this one extra hop; it adds a few millisecon
 | Refresh or a short network drop | the same seat again, with the current state | nothing changes |
 | Same participant opens a second tab | new tab takes over, old one shows "Opened in another tab" | `replaced_by_new_tab` event |
 | A worker restarts (`docker compose restart backend-w1`) | its running sessions: "Session interrupted"; waiting: a new seat; finished: "Session finished" | on startup the worker marks its own unfinished sessions `interrupted` |
-| A worker crashes and stays down | the same, about 15 s later; new arrivals go to the other worker | the surviving worker marks the dead worker's sessions `interrupted` (`interrupted_detected_by`) |
+| A worker crashes | Docker starts it again (`restart: unless-stopped`), serving again within about 5 s; then the same as a restart | the same as a restart; the other worker never declares it dead, since it is back before the 15 s timeout |
+| A worker crashes and stays down (or is stopped with `docker compose kill`) | the same, about 15 s later; new arrivals go to the other worker | the surviving worker marks the dead worker's sessions `interrupted` (`interrupted_detected_by`) |
 | A worker freezes for over 15 s, then recovers | sessions carry on | marked `interrupted` while frozen (a false alarm), later `finished`; `interrupted_detected_by` stays as a trace |
+| Redis freezes or crashes (tested: frozen 8 s and 30 s, crashed for 20 s) | running sessions carry on; new arrivals see the waiting room a little longer (the browser retries) and are placed once Redis is back | nothing changes; no worker is wrongly declared dead |
 | MongoDB is down | sessions carry on | writes during the outage are lost (each failure is logged) |
 
 How the pieces work:
@@ -160,6 +171,12 @@ How the pieces work:
   either sends it back (worker alive) or tells it "Session interrupted" (worker declared dead).
 - **Wrong alarms.** A timeout cannot tell "dead" from "frozen for longer than the timeout". A frozen
   worker that wakes up notices it was declared dead and offers its waiting seats again.
+- **When Redis is gone.** Redis is only an index of the free seats; each worker's memory is the
+  truth about its own sessions. Every 10 s (and as soon as Redis is back) each worker checks that
+  Redis lists exactly its free seats and repairs the difference. That matters because a command that
+  timed out may still run later, and a Redis that restarts reloads an older snapshot. A worker also
+  waits until it has been beating steadily for 15 s before declaring another worker dead: right
+  after Redis comes back, everyone's heartbeat has lapsed at once.
 
 ### How much load
 
@@ -215,9 +232,9 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - A restart ends running sessions: they are marked `interrupted`, not resumed.
 - Each worker uses one CPU core. Two workers saturate at about 1,500 parallel sessions, about twice
   one process ([docs/load-test.md](docs/load-test.md)).
-- An outage of **Redis** itself was not tested. Running sessions do not use Redis and should carry
-  on, but new arrivals cannot be placed until it is back, and after an outage longer than the
-  worker timeout the workers may wrongly declare each other dead (the false alarm above).
+- While **Redis** is down, nobody new can be placed: arrivals wait (tested up to 30 s). Arrivals in
+  the first seconds after it is back can start a new session instead of filling an older one; the
+  older one then fills with the next arrivals. Redis has no persistence beyond its periodic snapshot.
 - A dead worker is detected by a timeout, and a timeout cannot tell "dead" from "stalled for longer
   than 15 s". A stalled worker is wrongly declared dead: its sessions are marked `interrupted` in the
   DB although they keep running (a session that then finishes is set to `finished`;
@@ -234,9 +251,8 @@ Full list with reasons, plus the dev log: [docs/decisions.md](docs/decisions.md)
 - Measure LLM latency and tune pacing and the time cap from real data, then pilot with real
   participants to check whether people can spot the AI.
 - Resume (instead of only marking) sessions after a restart or a worker's death.
-- `restart: unless-stopped` for the workers, so a crashed worker comes back on its own.
 - A data export script (CSV per collection) and a minimal researcher dashboard.
-- Frontend tests (Playwright) in CI, plus a CI workflow running pytest and simulate.py for all conditions.
+- Browser tests (Playwright) and a short failover test in CI.
 
 ## Repo map
 
@@ -252,5 +268,6 @@ scripts/simulate.py        headless end-to-end check over WebSocket
 scripts/load_test.py       load test: many parallel sessions, latency percentiles
 docs/decisions.md          decisions + dev log
 docs/load-test.md          load test how-to and results
+.github/workflows/ci.yml   CI: tests, lint, end-to-end per condition on every push
 ai_logs/                   AI tool usage
 ```

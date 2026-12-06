@@ -1,0 +1,69 @@
+# Runs on GitHub's servers on every push (any branch) and on demand (Actions tab -> CI -> Run workflow).
+#   checks:     backend unit tests and lint, no Docker (about a minute)
+#   end-to-end: builds and starts the whole stack with Docker (the frontend build also type-checks the
+#               TypeScript), then plays one full session with scripts/simulate.py, once per condition
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"   # same as backend/Dockerfile
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - name: Install
+        run: pip install -r requirements-dev.txt
+      - name: Unit tests
+        run: python -m pytest -q
+      - name: Lint
+        run: python -m pylint app tests ../scripts/simulate.py ../scripts/load_test.py
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false   # one failing condition should not cancel the other two
+      matrix:
+        condition: [1h2ai, 2h1ai, 3h]
+    env:
+      # Short phases so one session takes about a minute. Read by docker-compose.yml.
+      CONDITION: ${{ matrix.condition }}
+      CHAT_SECONDS: 15
+      VOTE_SECONDS: 6
+      MIN_WAIT_SECONDS: 0
+      # Newer Docker Compose builds through "bake", which can stop to ask for file-system access.
+      BUILDX_BAKE_ENTITLEMENTS_FS: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the test client
+        run: pip install websockets==17.4   # same pin as backend/requirements-dev.txt
+      - name: Start the stack
+        run: docker compose up -d --build
+      - name: Wait until both workers are ready
+        run: |
+          for _ in $(seq 60); do
+            if [ "$(docker compose exec -T redis redis-cli SCARD workers)" = 2 ] \
+               && curl -sf http://127.0.0.1:3000/api/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "the workers did not register in Redis within 60 s"
+          exit 1
+      - name: Play one session
+        run: python scripts/simulate.py --condition "$CONDITION" --url ws://127.0.0.1:3000/ws
+      - name: Server logs (only if something failed)
+        if: failure()
+        run: docker compose logs --no-color

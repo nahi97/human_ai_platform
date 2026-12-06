@@ -1,6 +1,8 @@
 # Settings shared by every backend worker (YAML anchor, merged into backend-w1/backend-w2 below).
 x-backend: &backend
   build: ./backend
+  # Restart after a crash. Not after `docker compose stop` or `kill`: those count as stopped on purpose.
+  restart: unless-stopped
   env_file:
     - path: .env
       required: false
@@ -25,6 +27,7 @@ x-backend: &backend
 services:
   mongo:
     image: mongo:8
+    restart: unless-stopped
     # Not published to the host (avoids clashing with a local MongoDB).
     # Inspect data with: docker compose exec mongo mongosh experiment
     volumes:
@@ -37,6 +40,7 @@ services:
 
   redis:
     image: redis:8.2-alpine
+    restart: unless-stopped
     # Shared waiting room for the backend workers (see backend/app/shared.py). Not published.
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -60,6 +64,7 @@ services:
 
   frontend:
     build: ./frontend
+    restart: unless-stopped
     ports:
       - "${FRONTEND_PORT:-3000}:80"   # FRONTEND_PORT=3001 if 3000 is taken
     depends_on:

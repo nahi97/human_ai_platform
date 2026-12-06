@@ -24,6 +24,8 @@ from .shared import SharedLobby
 log = logging.getLogger("lobby")
 
 REAP_EVERY = 2.0   # seconds between checks for reservations nobody claimed
+AUDIT_EVERY = 5    # reaper rounds between seat audits (every 10 s)
+RETRY_BEAT = 0.5   # seconds before the next heartbeat after a failed one
 
 
 @dataclass
@@ -58,10 +60,13 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         # Sessions whose seats are already queued in Redis but that do not exist here yet: the Redis
         # reply is still in flight. A client claiming one of those seats waits for the event.
         self._creating: dict[str, asyncio.Event] = {}
+        # Seats that looked wrong at the last audit: ("missing" | "stale" | "extra", (session_id, index)).
+        self._suspects: set[tuple[str, tuple[str, str]]] = set()
 
     def start(self) -> None:
-        """Start background work. With Redis: the heartbeat, and the reaper that returns unclaimed seats
-        and cleans up after dead workers. Separate tasks, so a slow cleanup never delays a heartbeat."""
+        """Start background work. With Redis: the heartbeat, and the reaper that returns unclaimed seats,
+        cleans up after dead workers and audits this worker's seats in Redis. Separate tasks, so a slow
+        cleanup never delays a heartbeat."""
         if self.shared:
             self._heart = asyncio.create_task(self._heartbeat())
             self._reaper = asyncio.create_task(self._reap())
@@ -120,6 +125,27 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
 
     async def _new_arrival(self) -> Arrival:
         """Shared matching: the oldest free seat on any worker, else a new session on this worker."""
+        skipped: list[tuple[str, str, str]] = []
+        try:
+            return await self._match(skipped)
+        finally:
+            if skipped:
+                await self._put_back(skipped)
+
+    async def _put_back(self, seats: list[tuple[str, str, str]]) -> None:
+        """Return seats an arrival skipped because their worker's heartbeat was missing, to the front.
+
+        That worker may be alive after all: right after Redis came back (or restarted from an older
+        snapshot) every alive key has lapsed until the next beat. Dropping its seats would leave its
+        waiting sessions unable to fill. Seats of a worker declared dead meanwhile stay dropped (shared).
+        """
+        try:
+            await self.shared.put_back(seats)
+        except Exception as e:  # pylint: disable=broad-exception-caught  # the owner's seat audit repairs it
+            log.warning("could not put back %d skipped seat(s): %s", len(seats), e)
+
+    async def _match(self, skipped: list[tuple[str, str, str]]) -> Arrival:
+        """`_new_arrival`'s work. Seats of workers whose heartbeat is missing are added to `skipped`."""
         token = secrets.token_urlsafe(18)
         h = hash_token(token)
         # The would-be new session's id and human seats, so Redis can queue them in the same step
@@ -132,12 +158,13 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
                 worker, session_id, index = seat_ref
                 if worker != self.worker:
                     if not await self.shared.is_alive(worker):
-                        continue    # seat of a dead worker not cleaned up yet: drop it
+                        skipped.append(seat_ref)    # dead, or its key only lapsed: see _put_back
+                        continue
                     await self.shared.reserve(seat_ref, h)
                     return Arrival(new_token=token, redirect=worker)
                 if found := await self._ready_free_seat(session_id, index):
-                    await self.shared.set_owner(h, self.worker)
                     self._seat(*found, token)
+                    await self._remember_owner(h)
                     return Arrival(*found, new_token=token)
                 # one of our own seats that is no longer free (session gone or started): skip it
             # Its other seats are queued already and may be claimed any moment: create it now.
@@ -146,8 +173,20 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
             self._seat(session, seat, token)
         finally:
             self._creating.pop(new_id).set()    # wake claims waiting for this session (or give up)
-        await self.shared.set_owner(h, self.worker)
+        await self._remember_owner(h)
         return Arrival(session, seat, token)
+
+    async def _remember_owner(self, token_hash: str) -> None:
+        """Note in Redis that this worker holds the participant's seat, if Redis lets us.
+
+        The seat is already taken in memory. Failing the arrival now would leave it taken by a token
+        the participant never receives, so the session could never fill. The note only helps a
+        reconnect that lands on another worker; the browser normally comes straight back here.
+        """
+        try:
+            await self.shared.set_owner(token_hash, self.worker)
+        except Exception as e:  # pylint: disable=broad-exception-caught  # optional hint, see docstring
+            log.warning("could not note the owner of a new participant: %s", e)
 
     def _new_session(self, session_id: Optional[str] = None) -> Session:
         """Create a waiting session owned by this worker."""
@@ -180,17 +219,58 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
 
     async def _reap(self) -> None:
         """Every REAP_EVERY seconds: put back seats whose client never reconnected to claim them, and
-        clean up after workers whose heartbeat expired."""
+        clean up after workers whose heartbeat expired. Every AUDIT_EVERY rounds: audit this worker's seats."""
+        rounds = 0
         while True:
             await asyncio.sleep(REAP_EVERY)
+            rounds += 1
             try:
                 for session_id, index in await self.shared.expired():
                     if self._free_seat(session_id, index):
                         await self.shared.offer_seats(session_id, [index], front=True)
-                for dead in await self.shared.clear_dead_workers():
+                for dead in await self.shared.clear_dead_workers(steady=self.cfg.durations.worker_timeout):
                     await self._mark_dead(dead)
+                if rounds % AUDIT_EVERY == 0:
+                    await self._audit_seats()
             except Exception as e:  # pylint: disable=broad-exception-caught  # retry on the next tick
                 log.warning("reaper failed: %s", e)
+
+    async def _audit_seats(self, at_once: bool = False) -> None:
+        """Make Redis list exactly the free seats of this worker's waiting sessions; memory is the truth.
+
+        Repairs what a failed Redis call or a Redis restart left behind: a seat taken off the list by a call
+        whose reply never arrived (lost: its session could never fill), entries of sessions that no longer
+        wait or were never created, and seats listed twice. A seat is only touched if it looked wrong at the
+        previous audit too: during a normal hand-over a seat is briefly in neither place.
+
+        `at_once`: offer missing seats at the first sighting. Used when Redis is back after an outage:
+        the outage broke any hand-over anyway, and the participants who waited to retry are about to
+        arrive all at once. A seat offered twice is still safe: this worker refuses a taken seat.
+        """
+        listed, reserved = await self.shared.own_seats()
+        expected = {(s.id, str(i)) for s in self.sessions if s.phase == Phase.WAITING
+                    for i, seat in enumerate(s.seats) if not seat.is_ai and seat.token is None}
+        found = {("missing", seat) for seat in expected - listed.keys() - reserved}
+        for seat, copies in listed.items():
+            if seat[0] in self._creating:
+                continue    # queued in Redis a moment before the session exists here (see _new_arrival)
+            if seat not in expected:
+                found.add(("stale", seat))
+            elif copies > 1:
+                found.add(("extra", seat))
+        repair = found & self._suspects
+        if at_once:
+            repair |= {item for item in found if item[0] == "missing"}
+        self._suspects = found - repair
+        for kind, (session_id, index) in sorted(repair):
+            if kind == "missing":
+                await self.shared.offer_seats(session_id, [index], front=True)
+            else:
+                await self.shared.remove_seat(session_id, index, keep=1 if kind == "extra" else 0)
+        if repair:
+            counts = {k: sum(1 for kind, _ in repair if kind == k) for k in ("missing", "stale", "extra")}
+            log.warning("seat audit: offered %(missing)d lost seat(s) again, removed %(stale)d stale and "
+                        "%(extra)d duplicate entries", counts)
 
     async def _mark_dead(self, dead: str) -> None:
         """`dead`'s heartbeat expired and this worker removed its seats: flag its unfinished sessions.
@@ -202,18 +282,31 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
                   "session(s) interrupted", dead, n)
 
     async def _heartbeat(self) -> None:
-        """Tell the other workers this one is alive, several times per timeout (a missed beat is fine)."""
+        """Tell the other workers this one is alive, several times per timeout (a missed beat is fine).
+
+        After a failed beat, try again soon (RETRY_BEAT): when Redis comes back, every alive key has
+        lapsed, and until a worker beats again the others take it for dead and skip its seats. The first
+        beat that works again also audits this worker's seats at once (a Redis that restarted from an
+        older snapshot lacks the newest ones).
+        """
         timeout = self.cfg.durations.worker_timeout
         registered = False    # the first successful beat adds this worker to the list: nothing to repair
+        failing = False
         while True:
+            pause = timeout / 5
             try:
                 missing = await self.shared.heartbeat(timeout)
                 if missing and registered:
                     await self._rejoin()
+                elif failing:
+                    await self._audit_seats(at_once=True)
                 registered = True
-            except Exception as e:  # pylint: disable=broad-exception-caught  # retry on the next beat
+                failing = False
+            except Exception as e:  # pylint: disable=broad-exception-caught  # retry soon
                 log.warning("heartbeat failed: %s", e)
-            await asyncio.sleep(timeout / 5)
+                failing = True
+                pause = min(pause, RETRY_BEAT)
+            await asyncio.sleep(pause)
 
     async def _rejoin(self) -> None:
         """This worker was missing from the worker list: another worker declared it dead (it stalled
@@ -221,8 +314,8 @@ class Manager:  # pylint: disable=too-many-instance-attributes  # registries + b
         our waiting sessions again. Running sessions carry on; MongoDB already calls them interrupted
         until they finish (then "finished" overwrites it; `interrupted_detected_by` remains as a trace).
         """
-        log.error("this worker (%s) had been declared dead by another worker; offering its waiting "
-                  "seats again", self.worker)
+        log.error("this worker (%s) was missing from the worker list (declared dead by another worker, "
+                  "or Redis lost its data); offering its waiting seats again", self.worker)
         for s in self.sessions:
             if s.phase == Phase.WAITING:
                 free = [str(i) for i, seat in enumerate(s.seats) if not seat.is_ai and seat.token is None]
